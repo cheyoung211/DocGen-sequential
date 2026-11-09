@@ -339,8 +339,9 @@ REMEDIATION_HINTS: Dict[str, str] = {
         "numbers into `content` yourself: every claim needs a supported operation with "
         "the right number of operands, and `content` must contain [[calc:<claim_id>]] "
         "for the result and [[calc:<claim_id>#<i>]] for EVERY operand (i from 0). A "
-        "result placeholder must be followed by a space, punctuation, or a closing `$` "
-        "-- write a percentage as '[[calc:p]] percent', not '[[calc:p]]\\%'."
+        "result placeholder must be followed by a space, punctuation, a closing math "
+        "delimiter, or the end of a table cell -- write a percentage as '[[calc:p]] percent', "
+        "not '[[calc:p]]\\%'."
     ),
     "math_recompute": (
         "The verifier recomputed one of this block's declared calculations and it does "
@@ -469,9 +470,11 @@ For Markdown pipe tables:
   Example: math_claims [{"claim_id": "tot", "operation": "sum", "operands":
   [12, 15, 8], "result": 35}] and content "The parts $[[calc:tot#0]] +
   [[calc:tot#1]] + [[calc:tot#2]]$ add up to $[[calc:tot]]$."
-- The number after a result placeholder must end at a space, punctuation, or
-  a closing `$`. Never put `\%`, `^`, `_`, `/`, a letter, or a digit directly
-  after [[calc:...]] for a RESULT: write a percentage as "[[calc:p]] percent".
+- The number after a result placeholder must end at a space, punctuation, a
+  closing math delimiter (`$`, `\)`, `\]`, `\end{...}`), or the end of a table
+  cell. In a Markdown pipe table write the cell as `| [[calc:tot]] |`. Never put
+  `\%`, `^`, `_`, `/`, a letter, or a digit directly after [[calc:...]] for a
+  RESULT: write a percentage as "[[calc:p]] percent".
 - Numbers you do not compute (given data, definitions) are written normally.
   Do not declare a claim for them.
 
@@ -480,7 +483,9 @@ For Markdown pipe tables:
   another section must keep unchanged, list it in `shared_values` with role
   "define". If a block restates a value that another section defined, list
   it with role "use". Add "unit" when it has one. Never list a symbol that is
-  local to a worked example.
+  local to a worked example. Add "scope" only when the same letter means
+  something else in another place; a "use" whose scope differs from the
+  "define" scope is a different quantity and is not compared.
 
 <Tools>
 Request `pandas_csv_to_latex_table` only when the requested block requires

@@ -7,6 +7,7 @@ from src.core.schemas import CheckOutcome, UnknownReason
 from src.core.shared_value_registry import (
     SharedValueCheckConfig,
     check_shared_value_consistency,
+    find_bare_number_tokens,
     find_symbol_value_occurrences,
 )
 from src.dataset.schemas import DependencyRelation
@@ -781,7 +782,6 @@ import pytest
     [
         "n = 3'",          # prime / derivative
         "n = 3°",          # degree sign
-        "n = 3&",
         "n = 3@",
         "n = 3#",
         'n = 3"',
@@ -796,6 +796,10 @@ def test_a_follower_no_earlier_round_ever_named_is_not_a_confirmed_value(text):
     # The previous blacklist accepted every one of these as a clean n=3,
     # because none of them was on its hand-grown list. A bare number is
     # only confirmed when what follows it is a known terminator.
+    # ("&" used to be in this list as an arbitrary unnamed character; B5
+    # moved it to the structural terminators below -- a cell/alignment
+    # separator ENDS a number, unlike a prime or a degree sign, which
+    # modify it.)
     assert find_symbol_value_occurrences(text, "n") == []
 
 
@@ -824,3 +828,55 @@ def test_every_legitimate_terminator_still_confirms_a_bare_number(text, expected
 @pytest.mark.parametrize("text", ["n = 3x", "n = 3.5.1", "n = 3,5", "n = 3:30", "$n = 3 apples$"])
 def test_glued_letters_numeric_notations_and_math_prose_words_stay_unconfirmed(text):
     assert find_symbol_value_occurrences(text, "n") == []
+
+
+# --- B5 (2026-11-09): structural boundaries ---------------------------------
+#
+# Found by running the MVP scenarios against the B4 wiring: a declared result
+# could not be placed as the last thing in a table cell or in a display
+# equation, because none of those closers was on the whitelist. Each of these
+# ENDS the construct the number sits in; none can continue the number.
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("\\[ n = 3 \\]", 3.0),                       # span's own closer
+        ("\\( n = 3 \\)", 3.0),
+        ("\\begin{equation} n = 3 \\end{equation}", 3.0),
+        ("\\begin{align} n = 3 \\\\ m = 4 \\end{align}", 3.0),     # row break
+        ("\\begin{tabular}{lr} n = 3 & x \\\\ \\end{tabular}", 3.0),  # cell separator
+        ("\\begin{itemize}\\item n = 3 \\end{itemize}", 3.0),      # environment end
+        ("| a | n = 3 |", 3.0),                           # Markdown table row
+        ("  | n = 3 | b |", 3.0),                         # indented row, middle cell
+        ("n = 3&", 3.0),
+    ],
+)
+def test_a_structural_boundary_confirms_the_number_before_it(text, expected):
+    assert [o.value for o in find_symbol_value_occurrences(text, "n")] == [expected]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "$ |n = 3| $",                    # absolute value inside math, not a cell
+        "n = 3 | m",                      # a pipe on a prose line is not a cell
+        "$n = 3 \\]",                     # a closer that is not THIS span's own
+        "\\[ n = 3 \\)",
+        "\\begin{equation} n = 3 \\end{align}",   # wrong environment name
+        "n = 3 \\&",                      # escaped ampersand
+        "n = 3 \\endgroup",               # \end... is not \end{
+        "n = 3 \\%",                      # percent stays deliberately out (see docstring)
+    ],
+)
+def test_a_lookalike_of_a_structural_boundary_stays_unconfirmed(text):
+    assert find_symbol_value_occurrences(text, "n") == []
+
+
+def test_a_pipe_in_a_table_row_inside_math_is_still_absolute_value():
+    assert find_symbol_value_occurrences("| $|n = 3|$ |", "n") == []
+
+
+def test_standalone_tokens_see_table_cells_and_display_equation_ends():
+    text = "| item | value |\n|---|---|\n| total | 35.5 |\n\n\\[ S = 35.5 \\]"
+    assert [t.value for t in find_bare_number_tokens(text)] == [35.5, 35.5]

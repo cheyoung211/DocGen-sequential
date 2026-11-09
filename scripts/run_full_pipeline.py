@@ -527,6 +527,11 @@ class DocGenPipeline:
         self.math_verification_enabled = math_verification_enabled
         self.max_math_repair_rounds = max_math_repair_rounds
         self.math_time_budget_s = math_time_budget_s
+        # The live objects of the most recent run() (document graph, the math
+        # runtime when enabled, the benchmark item). Nothing in the pipeline
+        # reads this; scripts/run_math_pilot.py uses it to probe what the
+        # finished run left behind (B5's source-change experiment).
+        self.last_run: Optional[Dict[str, Any]] = None
 
     def run(
         self,
@@ -640,6 +645,10 @@ class DocGenPipeline:
                     event_logger=event_logger, token_usage_records=token_usage_records,
                 )
                 math_state["runtime"] = math_runtime
+            self.last_run = {
+                "request_id": request_id, "project_dir": project_dir, "graph": graph,
+                "benchmark_item": benchmark_item, "math_runtime": math_runtime,
+            }
 
             # 2. Execution Loop: Process nodes until all are DRAFTED
             max_iterations = iterations
@@ -804,12 +813,16 @@ class DocGenPipeline:
         *,
         event_logger: EventLogger,
         token_usage_records: List[dict],
+        output_dir: Optional[str] = None,
     ) -> Optional[MathVerificationRuntime]:
         """Fix B / B4. ``None`` (verification skipped, said so on stdout) if
         the runtime cannot even be constructed -- instrumentation must not
         be able to stop generation, but the skip is never silent and the
         run log records ``math_verifier_enabled`` truthfully as requested
-        with no summary."""
+        with no summary. ``output_dir`` (default: the pipeline's own) lets a
+        caller build a runtime over a COPY of a finished run's sections
+        (the pilot's source-change experiment) without touching the run."""
+        out = output_dir if output_dir is not None else str(self.output_base)
         try:
             report = build_dependency_mapping_report(benchmark_item, graph) if benchmark_item is not None else None
 
@@ -818,7 +831,7 @@ class DocGenPipeline:
 
                 def _redraft(node_id: str) -> None:
                     self.text_agent.process_node(
-                        node_id, graph, request_id, output_dir=str(self.output_base),
+                        node_id, graph, request_id, output_dir=out,
                         event_logger=event_logger, usage_sink=token_usage_records,
                     )
                     if node_id not in redrafted:
@@ -832,7 +845,7 @@ class DocGenPipeline:
 
             return MathVerificationRuntime(
                 graph=graph, text_agent=self.text_agent, request_id=request_id,
-                output_dir=str(self.output_base), dependency_report=report,
+                output_dir=out, dependency_report=report,
                 event_logger=event_logger, usage_sink=token_usage_records,
                 redraft_dependents=redraft_dependents,
                 max_repair_rounds=self.max_math_repair_rounds,

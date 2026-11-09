@@ -3,6 +3,10 @@
 Notion "Revision (Additional verifiers)" §4 권장 구현 순서 4단계("B4–B5, C4–C5: 전체 실행 연결")
 중 **B4만** 구현한다. 코드 기준: 브랜치 `additional_verifier`, `74e0248`("stage3 revision11") 위.
 
+**B5 이후 바뀐 것** (`docs/av_stage4_b5_mvp_validation.md` §2): 아래 §1의 렌더 제약(표 셀·`\)`·`\]`·
+`\end{}` 앞의 결과 거부), §3의 scope 처리(다른 scope → 이제 비교하지 않음), §6의 선언 없는 의무(이제
+`shared_value_not_checked` 미해결)는 B5에서 고쳤다. 이 문서의 해당 문장은 B4 시점의 기록이다.
+
 **이번 라운드에 하지 않은 것** (사용자 지시: "먼저 B4"): B5(MVP 검증·실제 모델 pilot), C4/C5의
 미완 항목, I1/I2(LangGraph 모드를 CLI에 연결, 실제 모델 pilot), G1–G5(gold·평가), B6.
 
@@ -173,6 +177,7 @@ BLOCK이 추적 대상이면 `PATCH_BLOCK`, SECTION이면 `REGENERATE_SECTION`�
 `verified=True`는 미해결이 없고 **실제로 판정된(PASS/FAIL) claim 또는 공유 값 의무가 1개 이상**일 때만이다.
 선언이 하나도 없으면 `verified=False`, `claims_declared=0`. 선언 없이 끝난 공유 값 의무는
 `shared_value_obligations_without_declarations`로 센다 (충족으로 취급하지 않음, 모델도 호출하지 않음).
+[B5: 세기만 해서 다른 PASS가 있으면 `verified=True`가 됐다 — 이제 의무마다 `shared_value_not_checked` 미해결.]
 요약은 `run_result.json`의 `additional_verifier_metadata.math_verification_summary`와
 `math_verification.json`(요약 + 모든 Evidence·latency·findings + coverage + tool-call 로그 + 비용)에 쓰인다.
 `math_verifier_enabled`는 하드코딩이 아니라 파이프라인이 실제로 trigger를 켰는지 전달받는다.

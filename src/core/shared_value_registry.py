@@ -261,6 +261,46 @@ def _is_within_math_span(pos: int, spans: List[Tuple[int, int]]) -> bool:
     return any(start <= pos <= end for start, end in spans)
 
 
+def _enclosing_span(pos: int, spans: List[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+    """The confirmed math span containing ``pos`` (same inclusive-right rule
+    as ``_is_within_math_span``), or ``None``. Spans are produced by one
+    left-to-right scan and never overlap, so there is at most one."""
+    for span in spans:
+        if span[0] <= pos <= span[1]:
+            return span
+    return None
+
+
+def _span_closer(text: str, span: Tuple[int, int]) -> str:
+    """The exact closing delimiter of a confirmed ``span``, derived from how
+    it was opened (``_math_spans`` only emits a span after finding that
+    closer, so it is always present at ``span[1] - len(closer)``)."""
+    start = span[0]
+    if text.startswith("$$", start):
+        return "$$"
+    if text.startswith("$", start):
+        return "$"
+    if text.startswith("\\(", start):
+        return "\\)"
+    if text.startswith("\\[", start):
+        return "\\]"
+    if text.startswith("\\begin{", start):
+        name_end = text.find("}", start)
+        if name_end != -1:
+            return "\\end{" + text[start + len("\\begin{"):name_end] + "}"
+    return ""
+
+
+def _line_is_markdown_table_row(text: str, pos: int) -> bool:
+    """Whether the line containing ``pos`` is a Markdown pipe-table row
+    (its first non-blank character is ``|``)."""
+    line_start = text.rfind("\n", 0, pos) + 1
+    line_end = text.find("\n", pos)
+    if line_end == -1:
+        line_end = len(text)
+    return text[line_start:line_end].lstrip().startswith("|")
+
+
 #: Characters whose Unicode "whitespace-ness" carries newline/paragraph
 #: semantics (a new logical line), as opposed to merely visual spacing
 #: within one line. ``str.isspace()`` is True for both kinds -- this set
@@ -291,7 +331,9 @@ def _should_skip_whitespace(ch: str, in_math: bool) -> bool:
     return ch.isspace()
 
 
-def _is_bare_literal_terminated(text: str, pos: int, in_math: bool) -> bool:
+def _is_bare_literal_terminated(
+    text: str, pos: int, in_math: bool, span: Optional[Tuple[int, int]] = None
+) -> bool:
     """True only if the number ending at ``pos`` is POSITIVELY confirmed to
     be the whole right-hand side -- i.e. what follows it is one of the few
     things that legitimately end a bare number. Anything else (including
@@ -316,10 +358,28 @@ def _is_bare_literal_terminated(text: str, pos: int, in_math: bool) -> bool:
       glued to the number (``10x``), or any letter inside math mode
       (``$n = 2 x$`` is multiplication), is not confirmed.
 
-    Math-mode closers other than ``$`` (``\\)``, ``\\]``, ``\\end{...}``)
-    are backslash commands and therefore NOT confirmed -- a deliberate
-    recall loss; recognizing a span's own closer is a possible later
-    refinement, not needed to block wrong PASSes."""
+    STRUCTURAL BOUNDARIES (added by B5; before it, a number as the last
+    thing in a table cell or in a ``\\[ ... \\]`` / ``equation`` body was
+    unconfirmed, so a declared result could not be placed there at all).
+    These are accepted because each one ENDS the construct the number sits
+    in -- none of them can continue the number into a larger expression:
+
+    - ``span``, the confirmed math span the number is inside: the span's
+      OWN closing delimiter (``$$``, ``\\)``, ``\\]``, ``\\end{<same
+      environment>}``), derived from how the span was opened. A different
+      delimiter, or one that is not this span's closer, is not accepted;
+    - ``&`` (a cell / alignment separator) and the control symbol ``\\\\``
+      (a row break) -- LaTeX ``tabular``/``array``/``align`` row structure.
+      An escaped ``\\&`` starts with a backslash and is not ``&``;
+    - ``\\end{`` (the end of any environment: ``tabular``, ``itemize``, ...);
+    - outside math, ``|`` on a line that is a Markdown pipe-table row (its
+      first non-blank character is ``|``). The same ``|`` inside math is
+      absolute-value notation (``|x - 3|``) and stays unconfirmed, as does
+      a ``|`` on a prose line.
+
+    ``\\%`` (a percent sign glued to the number) is deliberately NOT here:
+    the prompt tells the model to write ``[[calc:p]] percent``, and a test
+    pins that choice."""
     i = pos
     while i < len(text) and _should_skip_whitespace(text[i], in_math):
         i += 1
@@ -330,6 +390,14 @@ def _is_bare_literal_terminated(text: str, pos: int, in_math: bool) -> bool:
     if ch in _NEWLINE_CHARS:
         return True
     if in_math and ch == "$":
+        return True
+    if span is not None:
+        closer = _span_closer(text, span)
+        if closer and i + len(closer) == span[1] and text.startswith(closer, i):
+            return True
+    if ch == "&" or text.startswith("\\\\", i) or text.startswith("\\end{", i):
+        return True
+    if ch == "|" and not in_math and _line_is_markdown_table_row(text, i):
         return True
     if ch in _CLAUSE_PUNCTUATION:
         return not (i + 1 < len(text) and text[i + 1].isdigit())
@@ -387,8 +455,9 @@ def find_symbol_value_occurrences(text: str, symbol: str) -> List[SharedValueOcc
     for match in pattern.finditer(text):
         if _is_within_math_span(match.end(), unparseable_spans):
             continue
-        in_math = _is_within_math_span(match.end(), confirmed_spans)
-        if not _is_bare_literal_terminated(text, match.end(), in_math):
+        span = _enclosing_span(match.end(), confirmed_spans)
+        in_math = span is not None
+        if not _is_bare_literal_terminated(text, match.end(), in_math, span):
             continue
         line = text.count("\n", 0, match.start()) + 1
         line_start = text.rfind("\n", 0, match.start()) + 1
@@ -439,8 +508,9 @@ def find_bare_number_tokens(text: str) -> List[BareNumberToken]:
     for match in _BARE_NUMBER_PATTERN.finditer(text):
         if _is_within_math_span(match.end(), unparseable_spans):
             continue
-        in_math = _is_within_math_span(match.end(), confirmed_spans)
-        if not _is_bare_literal_terminated(text, match.end(), in_math):
+        span = _enclosing_span(match.end(), confirmed_spans)
+        in_math = span is not None
+        if not _is_bare_literal_terminated(text, match.end(), in_math, span):
             continue
         tokens.append(
             BareNumberToken(

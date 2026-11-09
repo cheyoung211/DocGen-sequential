@@ -310,7 +310,8 @@ def render_declared_calculations(
                         f"the rendered result {text!r} is not a standalone numeric literal here "
                         f"({_context_snippet(rendered, start, len(text))}): a number directly followed by "
                         "a backslash command (e.g. \\%), '^', '_', '/', a letter, or another digit cannot be "
-                        "verified. Put the result where it ends at a space/punctuation/closing '$', e.g. "
+                        "verified. Put the result where it ends at a space/punctuation, the end of its math "
+                        "delimiter ($, \\), \\], \\end{...}) or a table cell/row boundary (|, &, \\\\), e.g. "
                         f"write a percentage as '[[calc:{claim.claim_id}]] percent'."
                     ),
                 )
@@ -376,7 +377,11 @@ def verify_declared_anchors(content: str, claims: List[DeclaredCalculation]) -> 
 #: Bumped whenever rendering/anchoring rules change, so a persisted record is
 #: always attributable to the rules that produced it (same convention as
 #: ``MARKDOWN_EMPHASIS_RULE_VERSION``). 1 = initial B4 rules.
-MATH_DECLARATION_RULE_VERSION = 1
+#: 2 = B5: a result may end at a table cell/row boundary (pipe, ampersand, a
+#: double-backslash row break), at its own math span's closer (backslash-paren,
+#: backslash-bracket, end-of-environment) or at any end-of-environment --
+#: shared_value_registry's terminator whitelist grew.
+MATH_DECLARATION_RULE_VERSION = 2
 
 
 def persist_math_declaration_pass(

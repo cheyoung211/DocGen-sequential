@@ -128,9 +128,9 @@ class RepairRoute(BaseModel):
 class UnresolvedItem(BaseModel):
     """One thing the run could not close. ``kind`` is one of
     ``math_fail``, ``math_unknown``, ``shared_value_fail``,
-    ``shared_value_unknown``, ``repair_not_carried_out``,
-    ``repair_budget_exhausted``, ``check_not_executed``,
-    ``latest_version_unverified``."""
+    ``shared_value_unknown``, ``shared_value_not_checked``,
+    ``repair_not_carried_out``, ``repair_budget_exhausted``,
+    ``check_not_executed``, ``latest_version_unverified``."""
 
     kind: str
     artifact_id: str
@@ -164,6 +164,8 @@ class MathVerificationSummary(BaseModel):
     check_latency_s_total: float = 0.0
     unresolved: List[UnresolvedItem] = Field(default_factory=list)
     declaration_conflicts: Dict[str, str] = Field(default_factory=dict)
+    #: obligation key -> {symbol: why it was not compared} (B5: declared scopes differ)
+    declarations_not_compared: Dict[str, Dict[str, str]] = Field(default_factory=dict)
     verified: bool = False
 
 
@@ -465,21 +467,25 @@ class MathVerificationRuntime:
             collected.extend(by_id[c.constraint_id] for c in constraints if c.constraint_id in by_id)
         return collected
 
-    def _declared_shared_value_obligations(self) -> Tuple[List[CrossSectionObligation], int]:
+    def _declared_shared_value_obligations(
+        self,
+    ) -> Tuple[List[CrossSectionObligation], List[CrossSectionObligation]]:
         """MATCHED must_reuse/must_be_consistent_with obligations whose
-        source AND target both declared the symbol, plus how many had no
-        declarations (reported, never silently treated as satisfied)."""
+        source AND target both declared the symbol (and whose declared
+        scopes agree), and -- separately -- the ones that cannot be
+        compared. The second list is never treated as satisfied: the
+        summary lists each one as ``shared_value_not_checked``."""
         if self.dependency_report is None:
-            return [], 0
+            return [], []
         declared: List[CrossSectionObligation] = []
-        without = 0
+        without: List[CrossSectionObligation] = []
         for obligation in self.dependency_report.cross_section_obligations:
             if obligation.status != MappingStatus.MATCHED or obligation.relation not in _SHARED_VALUE_RELATIONS:
                 continue
             if self.resolver(obligation).get("relevant_symbols"):
                 declared.append(obligation)
             else:
-                without += 1
+                without.append(obligation)
         return declared, without
 
     def _check_shared_values(self) -> List[Evidence]:
@@ -747,7 +753,28 @@ class MathVerificationRuntime:
                         )
 
         declared, without = self._declared_shared_value_obligations()
-        out.shared_value_obligations_without_declarations = without
+        out.shared_value_obligations_without_declarations = len(without)
+        out.declarations_not_compared = {k: dict(v) for k, v in self.resolver.not_compared.items()}
+        for obligation in without:
+            key = f"{obligation.dependency_id}::{obligation.target_section_id}"
+            left_out = self.resolver.not_compared.get(key)
+            reason = (
+                "; ".join(f"{symbol}: {why}" for symbol, why in sorted(left_out.items())) if left_out
+                else self.resolver.conflicts.get(key)
+                or "the source did not declare (role=define) and the target did not declare (role=use) a shared value"
+            )
+            unresolved.append(
+                UnresolvedItem(
+                    kind="shared_value_not_checked",
+                    artifact_id=obligation.matched_target_section_id or obligation.target_section_id,
+                    constraint_id=key,
+                    detail=(
+                        f"{obligation.relation.value} obligation was not checked: {reason}. "
+                        "A reused definition or other non-numeric content is not verified by the math "
+                        "verifier at all."
+                    ),
+                )
+            )
         for obligation in declared:
             out.shared_value_obligations_checked += 1
             target_id = obligation.matched_target_section_id or ""

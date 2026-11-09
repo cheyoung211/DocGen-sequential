@@ -233,11 +233,23 @@ class SharedValueDeclarationResolver:
     relevant symbols (and says why in ``conflicts``) instead of picking one:
     the registry then answers UNKNOWN. Silently comparing under a guessed
     unit could PASS a unit mismatch, which is the one direction that must
-    not happen. Per-symbol context is a documented limit of this stage."""
+    not happen. Per-symbol context is a documented limit of this stage.
+
+    A symbol whose source ``define`` scope differs from its target ``use``
+    scope is NOT compared (B5): two declarations that name different scopes
+    are, by the declarations' own words, two different objects -- the
+    plan's "다른 예제의 n 값은 다를 수 있다". Passing the two scopes through
+    to the registry instead (what B4 did) made it report a scope difference
+    as a FAIL, i.e. a false positive on exactly the legitimate case. The
+    symbol is listed in ``not_compared`` with the reason; it is neither a
+    PASS nor a FAIL, and when it was the only shared symbol the obligation
+    stays UNKNOWN, never satisfied."""
 
     def __init__(self, store: ArtifactGraphStore) -> None:
         self._store = store
         self.conflicts: Dict[str, str] = {}
+        #: obligation key -> {symbol: why it was left out of the comparison}
+        self.not_compared: Dict[str, Dict[str, str]] = {}
 
     def _declarations(self, section_id: Optional[str], role: str) -> Dict[str, List[Any]]:
         if not section_id:
@@ -265,12 +277,34 @@ class SharedValueDeclarationResolver:
         source_decls = self._declarations(obligation.matched_source_section_id, "define")
         target_decls = self._declarations(obligation.matched_target_section_id, "use")
         shared = [symbol for symbol in source_decls if symbol in target_decls]
+        key = f"{obligation.dependency_id}::{obligation.target_section_id}"
+        if not shared:
+            self.not_compared.pop(key, None)
+            return {}
+
+        # Different declared scopes = different objects: leave the symbol out.
+        left_out: Dict[str, str] = {}
+        comparable: List[str] = []
+        for symbol in shared:
+            source_scopes = {d.scope for d in source_decls[symbol]}
+            target_scopes = {d.scope for d in target_decls[symbol]}
+            if len(source_scopes) == 1 and len(target_scopes) == 1 and source_scopes != target_scopes:
+                left_out[symbol] = (
+                    f"declared scope differs (source '{next(iter(source_scopes))}' vs. target "
+                    f"'{next(iter(target_scopes))}') -- a different object, not compared"
+                )
+            else:
+                comparable.append(symbol)
+        if left_out:
+            self.not_compared[key] = left_out
+        else:
+            self.not_compared.pop(key, None)
+        shared = comparable
         if not shared:
             return {}
 
         source_ctx = self._context([d for s in shared for d in source_decls[s]])
         target_ctx = self._context([d for s in shared for d in target_decls[s]])
-        key = f"{obligation.dependency_id}::{obligation.target_section_id}"
         if source_ctx is None or target_ctx is None:
             self.conflicts[key] = (
                 f"declared scope/unit/assumptions disagree among {shared} on the "

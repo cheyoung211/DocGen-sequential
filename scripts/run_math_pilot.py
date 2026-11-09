@@ -1,0 +1,745 @@
+"""B5 pilot: run the REAL pipeline with the math verifier on a small set of
+development samples and report what actually happened.
+
+Notion "Revision (Additional verifiers)" B5 ends with "source 변경 후 과거 PASS
+무효화와 무관한 artifact 보존을 실제 pilot에서 확인한다", and I2 adds "Fake
+기반 테스트만으로 실제 적용 완료를 표시하지 않는다". Everything under ``test/``
+drives a scripted LLM; this script is the part that does not. It needs a
+reachable model (``--text-model``/``--planner-model``, local Qwen via vLLM or an
+API model) and a LaTeX engine; nothing here fakes either.
+
+What one invocation does, per sample and per ARM:
+
+- arm ``verifier``   -- math verification on (the trigger), declarations rendered.
+- arm ``no_trigger`` -- ``--disable-math-verifier``: SAME prompt and SAME render,
+  no checks. The Stage 0 P4 trigger-only control. (A comparison against a run
+  with the pre-B4 prompt needs the pre-B4 commit; this script cannot make it.)
+
+and for each ``verifier`` run, optionally the SOURCE-CHANGE experiment
+(``--source-change``) on a COPY of the finished run's sections (the run's own
+outputs are never modified): re-verify the final artifacts from scratch, change
+a source, and record what became non-live, what stayed live, and what was
+re-checked.
+
+Outputs under ``--out-dir``: ``<arm>/<sample_id>/...`` (the normal pipeline
+outputs), ``pilot_report.json`` (every number below) and ``pilot_report.md``
+(the same, readable, plus a spot-check sheet).
+
+Honest limits, repeated in the report: ``numbers.coverage`` is how many
+standalone numeric literals were tied to a declared calculation -- it says
+nothing about the arithmetic of the rest. The spot-check sheet exists so a
+person can estimate that; the pilot itself does not."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import random
+import re
+import shutil
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.append(str(REPO_ROOT))
+sys.path.append(str(REPO_ROOT / "scripts"))
+
+from src.common.schemas import TextAgentOutput  # noqa: E402
+from src.common.state import NodeStatus, NodeType  # noqa: E402
+from src.core.dependency_constraint_provider import DependencyConstraintProvider  # noqa: E402
+from src.core.dependency_mapping import (  # noqa: E402
+    CrossSectionObligation,
+    DependencyMappingReport,
+    MappingStatus,
+)
+from src.core.math_declarations import format_rendered_number  # noqa: E402
+from src.core.shared_value_registry import find_bare_number_tokens  # noqa: E402
+from src.dataset.schemas import DependencyRelation  # noqa: E402
+
+ARMS = ("verifier", "no_trigger")
+
+#: Default development samples: calculation-heavy, with dependency edges (so
+#: the source-change experiment has something to act on). Not held-out data.
+DEFAULT_SAMPLE_IDS = (
+    "fin_econ_corporate_financial_analysis_0001",
+    "stats_ml_bias_variance_tradeoff_0024",
+)
+
+_DECLARATION_ERROR_CLASSES = (
+    ("unsupported_operation", re.compile(r"unsupported operation")),
+    ("operand_never_placed", re.compile(r"operand \d+ is never placed")),
+    ("result_never_placed", re.compile(r"result is never placed")),
+    ("result_not_standalone", re.compile(r"not a standalone numeric literal")),
+    ("undeclared_placeholder", re.compile(r"was not declared in math_claims")),
+    ("operand_index_out_of_range", re.compile(r"names operand \d+, but the claim")),
+    ("leftover_marker", re.compile(r"marker remains")),
+    ("duplicate_claim_id", re.compile(r"duplicate claim_id")),
+    ("arity_or_operand_count", re.compile(r"operand|arity|at least one")),
+)
+
+
+def classify_declaration_error(message: str) -> str:
+    for name, pattern in _DECLARATION_ERROR_CLASSES:
+        if pattern.search(message):
+            return name
+    return "other"
+
+
+# ---------------------------------------------------------------------------
+# reading a finished run
+# ---------------------------------------------------------------------------
+
+
+def _read_json(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _final_blocks_files(sections_dir: Path) -> List[Path]:
+    """``<section>.blocks.json`` only. TextAgent also keeps
+    ``<section>.pre_repair_<N>.blocks.json`` (the content a repair replaced);
+    counting those would count every repaired claim again."""
+    if not sections_dir.is_dir():
+        return []
+    return [p for p in sorted(sections_dir.glob("*.blocks.json")) if ".pre_repair_" not in p.name]
+
+
+def _claim_anchor_offsets(block) -> set:
+    offsets = set()
+    for claim in block.math_claims:
+        offsets.update(anchor.offset for anchor in claim.result_anchors)
+        for anchors in claim.operand_anchors:
+            offsets.update(anchor.offset for anchor in anchors)
+    return offsets
+
+
+def uncovered_literal_lines(block) -> List[str]:
+    """The text line of every standalone number in ``block`` that no declared
+    calculation accounts for (what a person would spot-check)."""
+    covered = _claim_anchor_offsets(block)
+    lines = block.content.split("\n")
+    out: List[str] = []
+    for token in find_bare_number_tokens(block.content):
+        if token.start in covered:
+            continue
+        line = lines[token.line - 1].strip() if 0 < token.line <= len(lines) else ""
+        out.append(line[:240])
+    return out
+
+
+def analyze_run(project_dir: Path) -> Dict[str, Any]:
+    """Everything measurable from one finished run's directory, without
+    re-running anything."""
+    project_dir = Path(project_dir)
+    run_result = _read_json(project_dir / "run_result.json") or {}
+    sections_dir = project_dir / "sections"
+
+    declaration: Dict[str, Any] = {
+        "sections": 0, "unreadable_sections": 0, "blocks": 0, "blocks_with_claims": 0, "claims": 0,
+        "claims_by_operation": {}, "shared_value_declarations": {"define": 0, "use": 0},
+        "render_passes": 0, "render_accepted": 0, "render_rejected": 0, "render_rejection_reasons": {},
+        "render_transform_latency_s": 0.0,
+    }
+    operations: Counter = Counter()
+    reasons: Counter = Counter()
+    literals_total = literals_covered = 0
+
+    digit_runs = anchored_numbers = 0
+    for path in _final_blocks_files(sections_dir):
+        try:
+            output = TextAgentOutput.model_validate_json(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 -- an unreadable file is counted, not fatal
+            declaration["unreadable_sections"] += 1
+            continue
+        declaration["sections"] += 1
+        for block in output.blocks:
+            declaration["blocks"] += 1
+            if block.math_claims:
+                declaration["blocks_with_claims"] += 1
+            for claim in block.math_claims:
+                declaration["claims"] += 1
+                operations[claim.operation] += 1
+            for value in block.shared_values:
+                declaration["shared_value_declarations"][value.role] += 1
+            tokens = find_bare_number_tokens(block.content)
+            covered = _claim_anchor_offsets(block)
+            literals_total += len(tokens)
+            literals_covered += sum(1 for t in tokens if t.start in covered)
+            digit_runs += len(re.findall(r"\d+(?:\.\d+)?", block.content))
+            anchored_numbers += len(covered)
+    declaration["claims_by_operation"] = dict(operations)
+
+    for path in sorted(sections_dir.glob("*.math_declaration_pass_*.json")) if sections_dir.is_dir() else []:
+        record = _read_json(path)
+        if record is None:
+            continue
+        declaration["render_passes"] += 1
+        declaration["render_transform_latency_s"] += float(record.get("transform_latency_s") or 0.0)
+        if record.get("rendered"):
+            declaration["render_accepted"] += 1
+        else:
+            declaration["render_rejected"] += 1
+            for error in record.get("errors", []):
+                reasons[classify_declaration_error(str(error.get("message", "")))] += 1
+    declaration["render_rejection_reasons"] = dict(reasons)
+
+    metadata = run_result.get("additional_verifier_metadata") or {}
+    verification = metadata.get("math_verification_summary")
+    token_usage = run_result.get("token_usage") or {}
+    return {
+        "project_dir": str(project_dir),
+        "status": run_result.get("status"),
+        "compile_success": run_result.get("compile_success"),
+        "error_message": run_result.get("error_message"),
+        "elapsed_s": run_result.get("elapsed_time"),
+        "generation_attempts": run_result.get("total_generation_attempts"),
+        "llm_calls": token_usage.get("call_count"),
+        "total_tokens": token_usage.get("total_tokens"),
+        "declaration": declaration,
+        "numbers": {
+            # numbers the verifier can tie to a role (both ends confirmed); a number
+            # followed by an operator ("12 + 15") is deliberately not one of them
+            "standalone_literals": literals_total,
+            "covered_by_a_declared_calculation": literals_covered,
+            "coverage": (literals_covered / literals_total) if literals_total else None,
+            # the crude outer bound: every digit run in the final text (years, section
+            # numbers, operands in expressions ...), vs. the numbers placed by declarations
+            "digit_runs": digit_runs,
+            "declared_numbers_placed": anchored_numbers,
+            "declared_share_of_digit_runs": (anchored_numbers / digit_runs) if digit_runs else None,
+        },
+        "verification": verification,
+        "unresolved_kinds": dict(Counter(u["kind"] for u in (verification or {}).get("unresolved", []))),
+        "math_verifier_enabled": metadata.get("math_verifier_enabled"),
+        "text_agent_prompt_hash": metadata.get("text_agent_prompt_hash"),
+        "code_commit": metadata.get("code_commit"),
+    }
+
+
+def spot_check_sheet(project_dir: Path, *, k: int = 12, seed: int = 0) -> Dict[str, Any]:
+    """For a person: every declared claim with its verdict, and a seeded
+    sample of lines that carry numbers nobody declared. The sample is how the
+    miss rate (wrong arithmetic the verifier never saw) gets estimated."""
+    project_dir = Path(project_dir)
+    sections_dir = project_dir / "sections"
+    verdicts: Dict[str, str] = {}
+    report = _read_json(project_dir / "math_verification.json") or {}
+    for item in report.get("evidence", []):
+        verdicts[item.get("constraint_id", "")] = item.get("outcome", "?")
+
+    claims: List[Dict[str, Any]] = []
+    uncovered: List[Dict[str, str]] = []
+    for path in _final_blocks_files(sections_dir):
+        try:
+            output = TextAgentOutput.model_validate_json(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        section = path.name[: -len(".blocks.json")]
+        for block in output.blocks:
+            for claim in block.math_claims:
+                cid = f"math::{block.block_id}::{block.block_id}::{claim.claim_id}"
+                claims.append({
+                    "section": section, "block": block.block_id, "claim": claim.claim_id,
+                    "operation": claim.operation, "operands": claim.operands, "result": claim.result,
+                    "verdict": verdicts.get(cid, "not recorded"),
+                })
+            for line in uncovered_literal_lines(block):
+                uncovered.append({"section": section, "block": str(block.block_id), "line": line})
+    random.Random(seed).shuffle(uncovered)
+    return {"claims": claims, "uncovered_total": len(uncovered), "uncovered_sample": uncovered[:k]}
+
+
+# ---------------------------------------------------------------------------
+# the source-change experiment (on a copy of a finished run)
+# ---------------------------------------------------------------------------
+
+
+def _drafted_sections(graph) -> List[str]:
+    return [
+        node.id for node in graph.nodes.values()
+        if node.type in (NodeType.SECTION, NodeType.SUBSECTION) and node.status == NodeStatus.DRAFTED
+    ]
+
+
+def _sync_in_dependency_order(runtime, graph) -> List[str]:
+    """Mirror every drafted section, sources before the sections that
+    recorded having read them (a read edge is only drawn to a source that is
+    already in the store)."""
+    pending = _drafted_sections(graph)
+    done: List[str] = []
+    while pending:
+        progressed = False
+        for node_id in list(pending):
+            recorded = [
+                str(entry.get("depends_on"))
+                for entry in (graph.nodes[node_id].spec.get("dependency_versions_used") or [])
+            ]
+            if all(source not in pending or source == node_id for source in recorded):
+                runtime.sync_section(node_id, new_section_version=True)
+                pending.remove(node_id)
+                done.append(node_id)
+                progressed = True
+        if not progressed:  # a cycle cannot happen after the pipeline's own check; do not loop forever
+            for node_id in pending:
+                runtime.sync_section(node_id, new_section_version=True)
+                done.append(node_id)
+            break
+    return done
+
+
+def _readers_of(graph, source_id: str) -> List[str]:
+    return [
+        node.id for node in graph.nodes.values()
+        if any(str(entry.get("depends_on")) == source_id for entry in (node.spec.get("dependency_versions_used") or []))
+    ]
+
+
+def _state(runtime, artifact_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for artifact_id in artifact_ids:
+        stored = runtime.store.latest(artifact_id)
+        out[artifact_id] = {
+            "version": stored.ref.version if stored else None,
+            "live": sorted(
+                (e.constraint_id, e.outcome.value, e.checked_artifact.version)
+                for e in runtime.store.live_evidence(artifact_id)
+            ),
+        }
+    return out
+
+
+def _check_calls(runtime, artifact_ids: Iterable[str]) -> int:
+    wanted = set(artifact_ids)
+    return sum(
+        1 for entry in runtime.store.log.tool_calls
+        if getattr(entry.call, "artifact", None) is not None and entry.call.artifact.artifact_id in wanted
+    )
+
+
+def _all_artifact_ids(runtime, graph) -> List[str]:
+    return sorted(set(_drafted_sections(graph)) | set(runtime._block_section))  # noqa: SLF001 -- same repo, read-only
+
+
+def _write_output(path: Path, output: TextAgentOutput) -> None:
+    path.write_text(output.model_dump_json(indent=2), encoding="utf-8")
+
+
+def _natural_pair(runtime) -> Optional[Tuple[CrossSectionObligation, str]]:
+    """A (obligation, symbol) the model's own ``shared_values`` declarations
+    produced, whose target currently holds a live verdict."""
+    declared, _ = runtime._declared_shared_value_obligations()  # noqa: SLF001
+    for obligation in declared:
+        target = obligation.matched_target_section_id or ""
+        cid = f"{obligation.dependency_id}::{obligation.target_section_id}"
+        live = [e for e in runtime.store.live_evidence(target) if e.constraint_id == cid]
+        symbols = runtime.resolver(obligation).get("relevant_symbols") or []
+        if live and symbols:
+            return obligation, symbols[0]
+    return None
+
+
+def _bump_declared_value(runtime, graph, sections_dir: Path, obligation, symbol: str) -> Optional[Dict[str, Any]]:
+    """Change the number a source block states for ``symbol`` (value + 1),
+    in the copied blocks.json. Returns what was changed, or ``None`` if no
+    editable restatement exists."""
+    source_id = obligation.matched_source_section_id
+    path = sections_dir / f"{source_id}.blocks.json"
+    output = TextAgentOutput.model_validate_json(path.read_text(encoding="utf-8"))
+    pattern = re.compile(rf"({re.escape(symbol)}\s*=\s*)(-?\d+(?:\.\d+)?)")
+    for block in output.blocks:
+        if not any(v.symbol == symbol and v.role == "define" for v in block.shared_values):
+            continue
+        anchors = _claim_anchor_offsets(block)
+        for match in pattern.finditer(block.content):
+            if any(match.start(2) <= offset < match.end(2) for offset in anchors):
+                continue  # a rendered, anchored number: do not hand-edit it
+            old = float(match.group(2))
+            new = format_rendered_number(old + 1.0)
+            block.content = block.content[: match.start(2)] + new + block.content[match.end(2):]
+            _write_output(path, output)
+            return {"block": block.block_id, "symbol": symbol, "old": old, "new": float(new)}
+    return None
+
+
+def _inject_pair(runtime, graph, sections_dir: Path, symbol: str = "Kpilot") -> Optional[Tuple[CrossSectionObligation, str]]:
+    """No pair came out of the model's own declarations: add one PAIR OF
+    SENTENCES to the copy so the invalidation machinery has a real verdict to
+    invalidate, on the real section structure. Marked ``injected`` in the
+    report -- it is not a natural failure, and it says nothing about the
+    model."""
+    from src.common.schemas import DeclaredSharedValue  # local: only the injected path needs it
+
+    drafted = _drafted_sections(graph)
+    edge: Optional[Tuple[str, str]] = None
+    for target in drafted:
+        for entry in graph.nodes[target].spec.get("dependency_versions_used") or []:
+            source = str(entry.get("depends_on"))
+            if source in drafted and source != target:
+                edge = (source, target)
+                break
+        if edge:
+            break
+    if edge is None and len(drafted) >= 2:
+        edge = (drafted[0], drafted[1])
+    if edge is None:
+        return None
+    source_id, target_id = edge
+
+    def _append(section_id: str, role: str, sentence: str) -> bool:
+        path = sections_dir / f"{section_id}.blocks.json"
+        output = TextAgentOutput.model_validate_json(path.read_text(encoding="utf-8"))
+        for block in reversed(output.blocks):
+            if block.type.value == "paragraph":
+                block.content = block.content + "\n\n" + sentence
+                block.shared_values = list(block.shared_values) + [DeclaredSharedValue(symbol=symbol, role=role)]
+                _write_output(path, output)
+                return True
+        return False
+
+    if not (_append(source_id, "define", f"For this check let ${symbol} = 10$ hold.")
+            and _append(target_id, "use", f"Here ${symbol} = 10$ is used again.")):
+        return None
+    obligation = CrossSectionObligation(
+        dependency_id="pilot_injected", relation=DependencyRelation.MUST_BE_CONSISTENT_WITH,
+        description="injected by run_math_pilot.py", source_section_id=source_id, target_section_id=target_id,
+        status=MappingStatus.MATCHED, matched_source_section_id=source_id, matched_target_section_id=target_id,
+    )
+    report = runtime.dependency_report
+    if report is None:
+        report = DependencyMappingReport(
+            section_mappings=[], component_mappings=[], cross_section_obligations=[], component_dependency_obligations=[],
+        )
+        runtime.dependency_report = report
+        runtime.dependency_provider = DependencyConstraintProvider(
+            report, runtime.store, extra_context_resolver=runtime.resolver
+        )
+    report.cross_section_obligations.append(obligation)
+    runtime.sync_section(source_id, new_section_version=True)
+    runtime.sync_section(target_id, new_section_version=True)
+    return obligation, symbol
+
+
+def run_source_change_experiment(pipeline, *, repair: bool = False, inject: str = "auto") -> Dict[str, Any]:
+    """See the module docstring. ``inject``: ``"auto"`` (only if the model
+    declared no usable shared value), ``"always"``, ``"never"``."""
+    last = getattr(pipeline, "last_run", None)
+    if not last or last.get("math_runtime") is None:
+        return {"exercised": False, "reason": "no math runtime from the last run (verifier disabled or setup failed)"}
+
+    from run_full_pipeline import EventLogger  # noqa: WPS433 -- heavy module, imported lazily
+
+    request_id = last["request_id"]
+    project_dir = Path(last["project_dir"])
+    exp_root = project_dir / "source_change_experiment"
+    shutil.rmtree(exp_root, ignore_errors=True)
+    sections_dir = exp_root / request_id / "sections"
+    shutil.copytree(project_dir / "sections", sections_dir)
+
+    graph = copy.deepcopy(last["graph"])
+    usage: List[dict] = []
+    runtime = pipeline._build_math_runtime(  # noqa: SLF001
+        request_id, graph, last["benchmark_item"],
+        event_logger=EventLogger(run_id=f"{request_id}/source_change"), token_usage_records=usage,
+        output_dir=str(exp_root),
+    )
+    if runtime is None:
+        return {"exercised": False, "reason": "could not rebuild a math runtime over the copied sections"}
+
+    _sync_in_dependency_order(runtime, graph)
+    baseline = runtime.finalize(repair=False)
+    original = last["math_runtime"].summary()
+    reproduced = {
+        key: getattr(baseline, key) == getattr(original, key)
+        for key in ("claims_declared", "claims_pass", "claims_fail", "claims_unknown",
+                    "shared_value_pass", "shared_value_fail", "shared_value_unknown")
+    }
+
+    pair = None if inject == "always" else _natural_pair(runtime)
+    injected = False
+    if pair is None and inject != "never":
+        pair = _inject_pair(runtime, graph, sections_dir)
+        injected = pair is not None
+        if pair is not None:
+            runtime.finalize(repair=False)
+    if pair is None:
+        return {
+            "exercised": False, "reason": "no shared-value pair to act on (none declared by the model, injection off or impossible)",
+            "baseline_reproduces_the_run": reproduced,
+        }
+    obligation, symbol = pair
+    source_id = obligation.matched_source_section_id
+    target_id = obligation.matched_target_section_id or obligation.target_section_id
+    key = f"{obligation.dependency_id}::{obligation.target_section_id}"
+
+    artifacts = _all_artifact_ids(runtime, graph)
+    readers = set(_readers_of(graph, source_id)) | {target_id}
+    unrelated_sections = [s for s in _drafted_sections(graph) if s != source_id and s not in readers]
+    unrelated_ids = [a for a in artifacts if a in unrelated_sections or runtime._block_section.get(a) in unrelated_sections]  # noqa: SLF001
+
+    before = _state(runtime, artifacts)
+    calls_before_unrelated = _check_calls(runtime, unrelated_ids)
+    calls_before_total = len(runtime.store.log.tool_calls)
+    target_before = [v for v in before[target_id]["live"] if v[0] == key]
+
+    change = _bump_declared_value(runtime, graph, sections_dir, obligation, symbol)
+    if change is None:
+        return {"exercised": False, "reason": f"no editable restatement of {symbol!r} in the source", "injected": injected}
+    runtime.sync_section(source_id, new_section_version=True)
+
+    after_change = _state(runtime, artifacts)
+    target_after_change = [v for v in after_change[target_id]["live"] if v[0] == key]
+    llm_before = len(usage)
+    final = runtime.finalize(repair=repair)
+    after_final = _state(runtime, artifacts)
+
+    return {
+        "exercised": True,
+        "injected": injected,
+        "source": source_id, "target": target_id, "obligation": key, "symbol": symbol, "change": change,
+        "baseline_reproduces_the_run": reproduced,
+        "invalidation": {
+            "target_live_verdicts_before": len(target_before),
+            "target_live_verdicts_after_the_source_changed": len(target_after_change),
+            "old_pass_invalidated": bool(target_before) and not target_after_change,
+            "vacuous": not target_before,
+        },
+        "unrelated": {
+            "sections": unrelated_sections,
+            "artifacts": len(unrelated_ids),
+            "versions_preserved": all(before[a]["version"] == after_final[a]["version"] for a in unrelated_ids),
+            "live_verdicts_preserved_through_the_change": all(before[a]["live"] == after_change[a]["live"] for a in unrelated_ids),
+            "live_verdicts_preserved_through_reverification": all(before[a]["live"] == after_final[a]["live"] for a in unrelated_ids),
+            "check_calls_added": _check_calls(runtime, unrelated_ids) - calls_before_unrelated,
+            "vacuous": not unrelated_ids,
+        },
+        "reverification": {
+            "repair": repair,
+            "check_calls_added_total": len(runtime.store.log.tool_calls) - calls_before_total,
+            "llm_calls": len(usage) - llm_before,
+            "verified_after": final.verified,
+            "shared_value": {"pass": final.shared_value_pass, "fail": final.shared_value_fail, "unknown": final.shared_value_unknown},
+            "unresolved_kinds": dict(Counter(u.kind for u in final.unresolved)),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# orchestration
+# ---------------------------------------------------------------------------
+
+
+def load_items(dataset: Path, ids: Sequence[str]) -> List[Dict[str, Any]]:
+    wanted = list(ids)
+    with open(dataset, "r", encoding="utf-8") as handle:
+        rows = [json.loads(line) for line in handle if line.strip()]
+    by_id = {row.get("sample_id"): row for row in rows}
+    missing = [i for i in wanted if i not in by_id]
+    if missing:
+        raise SystemExit(f"sample id(s) not in {dataset}: {missing}")
+    return [by_id[i] for i in wanted]
+
+
+def run_one(pipeline, item: Dict[str, Any], *, arm: str, iterations: int) -> Dict[str, Any]:
+    """Run one sample in one arm; never raises (a crash is a result)."""
+    from run_full_pipeline import build_user_query
+    from src.dataset.schemas import BenchmarkItem
+
+    sample_id = item.get("sample_id", "sample")
+    request_id = f"{sample_id}/{arm}"
+    try:
+        benchmark_item = BenchmarkItem.model_validate(item)
+    except Exception:  # noqa: BLE001
+        benchmark_item = None
+    started = time.perf_counter()
+    crashed: Optional[str] = None
+    try:
+        pipeline.run(
+            user_query=build_user_query(item), request_id=request_id, iterations=iterations,
+            benchmark_item=benchmark_item,
+        )
+    except Exception as exc:  # noqa: BLE001
+        crashed = f"{type(exc).__name__}: {exc}"
+    record = analyze_run(pipeline.output_base / request_id)
+    record.update({"sample_id": sample_id, "arm": arm, "request_id": request_id,
+                   "wall_clock_s": time.perf_counter() - started, "crashed": crashed})
+    return record
+
+
+def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {}
+    for arm in sorted({r["arm"] for r in records}):
+        runs = [r for r in records if r["arm"] == arm]
+        decl = [r["declaration"] for r in runs]
+        verification = [r["verification"] for r in runs if r.get("verification")]
+
+        def total(key: str) -> int:
+            return sum(d[key] for d in decl)
+
+        def vtotal(key: str) -> int:
+            return sum(v.get(key, 0) for v in verification)
+
+        literals = sum(r["numbers"]["standalone_literals"] for r in runs)
+        covered = sum(r["numbers"]["covered_by_a_declared_calculation"] for r in runs)
+        reasons: Counter = Counter()
+        for d in decl:
+            reasons.update(d["render_rejection_reasons"])
+        passes = total("render_passes")
+        summary[arm] = {
+            "runs": len(runs),
+            "completed": sum(1 for r in runs if r.get("crashed") is None and r.get("status") == "success"),
+            "crashed": [r["request_id"] for r in runs if r.get("crashed")],
+            "compile_success": sum(1 for r in runs if r.get("compile_success")),
+            "blocks": total("blocks"), "blocks_with_claims": total("blocks_with_claims"), "claims": total("claims"),
+            "declaration_rate": (total("blocks_with_claims") / total("blocks")) if total("blocks") else None,
+            "render_passes": passes, "render_rejected": total("render_rejected"),
+            "render_rejection_rate": (total("render_rejected") / passes) if passes else None,
+            "render_rejection_reasons": dict(reasons),
+            "standalone_literals": literals, "covered_literals": covered,
+            "coverage": (covered / literals) if literals else None,
+            "digit_runs": sum(r["numbers"]["digit_runs"] for r in runs),
+            "declared_numbers_placed": sum(r["numbers"]["declared_numbers_placed"] for r in runs),
+            "llm_calls": sum(r.get("llm_calls") or 0 for r in runs),
+            "total_tokens": sum(r.get("total_tokens") or 0 for r in runs),
+            "generation_attempts": sum(r.get("generation_attempts") or 0 for r in runs),
+            "elapsed_s": sum(r.get("elapsed_s") or 0.0 for r in runs),
+            "verification": {
+                key: vtotal(key) for key in (
+                    "claims_declared", "claims_pass", "claims_fail", "claims_unknown",
+                    "shared_value_obligations_checked", "shared_value_obligations_without_declarations",
+                    "shared_value_pass", "shared_value_fail", "shared_value_unknown",
+                    "repairs_attempted", "repairs_succeeded", "repairs_routed_upstream", "checks_executed",
+                )
+            } if verification else None,
+            "verified_runs": sum(1 for v in verification if v.get("verified")),
+        }
+    if {"verifier", "no_trigger"} <= set(summary):
+        a, b = summary["verifier"], summary["no_trigger"]
+        summary["verifier_minus_no_trigger"] = {
+            "llm_calls": a["llm_calls"] - b["llm_calls"],
+            "total_tokens": a["total_tokens"] - b["total_tokens"],
+            "generation_attempts": a["generation_attempts"] - b["generation_attempts"],
+            "elapsed_s": a["elapsed_s"] - b["elapsed_s"],
+            "note": "same prompt and render in both arms; sampling noise is NOT controlled (one run per cell).",
+        }
+    return summary
+
+
+def render_markdown(report: Dict[str, Any]) -> str:
+    lines = [
+        "# B5 pilot report", "",
+        f"- models: planner `{report['config']['planner_model']}`, text `{report['config']['text_model']}`",
+        f"- samples: {', '.join(report['config']['sample_ids'])}",
+        f"- text-agent prompt hash: `{report['config'].get('text_agent_prompt_hash')}`; code commit: `{report['config'].get('code_commit')}`",
+        "- one run per (sample, arm): differences between arms include sampling noise.", "",
+        "## Arms", "", "```json", json.dumps(report["arms"], indent=2, ensure_ascii=False), "```", "",
+    ]
+    if report.get("source_change"):
+        lines += ["## Source-change experiment", "", "```json",
+                  json.dumps(report["source_change"], indent=2, ensure_ascii=False), "```", ""]
+    lines += ["## Spot-check sheet (for a person)", "",
+              "`coverage` only says how many numbers were tied to a declared calculation; the arithmetic of the",
+              "rest was NOT checked. Read the sampled lines below and count the wrong ones.", ""]
+    for sheet in report.get("spot_check", []):
+        lines.append(f"### {sheet['request_id']}")
+        lines.append("")
+        lines.append(f"declared claims ({len(sheet['claims'])}):")
+        for claim in sheet["claims"]:
+            lines.append(f"- `{claim['section']}/{claim['block']}` {claim['operation']}({claim['operands']}) = {claim['result']} -> **{claim['verdict']}**")
+        lines.append("")
+        lines.append(f"undeclared-number lines: {sheet['uncovered_total']} total, sample:")
+        for row in sheet["uncovered_sample"]:
+            lines.append(f"- `{row['section']}/{row['block']}`: {row['line']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def run_pilot(
+    *, make_pipeline: Callable[[str], Any], items: Sequence[Dict[str, Any]], out_dir: Path, arms: Sequence[str],
+    iterations: int, source_change: bool, repair_in_experiment: bool, inject: str, config: Dict[str, Any],
+) -> Dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    records: List[Dict[str, Any]] = []
+    experiments: List[Dict[str, Any]] = []
+    sheets: List[Dict[str, Any]] = []
+    for item in items:
+        for arm in arms:
+            pipeline = make_pipeline(arm)
+            record = run_one(pipeline, item, arm=arm, iterations=iterations)
+            records.append(record)
+            config.setdefault("text_agent_prompt_hash", record.get("text_agent_prompt_hash"))
+            config.setdefault("code_commit", record.get("code_commit"))
+            if arm == "verifier":
+                sheet = spot_check_sheet(Path(record["project_dir"]))
+                sheet["request_id"] = record["request_id"]
+                sheets.append(sheet)
+                if source_change and record.get("crashed") is None:
+                    try:
+                        experiment = run_source_change_experiment(pipeline, repair=repair_in_experiment, inject=inject)
+                    except Exception as exc:  # noqa: BLE001
+                        experiment = {"exercised": False, "reason": f"experiment crashed: {type(exc).__name__}: {exc}"}
+                    experiment["request_id"] = record["request_id"]
+                    experiments.append(experiment)
+    report = {
+        "config": config, "runs": records, "arms": summarize_arms(records),
+        "source_change": experiments, "spot_check": sheets,
+    }
+    (out_dir / "pilot_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    (out_dir / "pilot_report.md").write_text(render_markdown(report), encoding="utf-8")
+    return report
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    from run_full_pipeline import DocGenPipeline  # heavy module (model clients, image generators): import lazily
+    from llm_client import DEFAULT_MODEL
+
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--dataset", default=str(REPO_ROOT / "data/benchmark/dev_debug.jsonl"))
+    parser.add_argument("--ids", nargs="+", default=list(DEFAULT_SAMPLE_IDS))
+    parser.add_argument("--planner-model", default=DEFAULT_MODEL)
+    parser.add_argument("--text-model", default=DEFAULT_MODEL)
+    parser.add_argument("--integrator-model", default=DEFAULT_MODEL)
+    parser.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
+    parser.add_argument("--out-dir", default=str(REPO_ROOT / "outputs" / f"math_pilot_{time.strftime('%m%d%H%M')}"))
+    parser.add_argument("--iterations", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--max-math-repair-rounds", type=int, default=2)
+    parser.add_argument("--math-time-budget-s", type=float, default=None)
+    parser.add_argument("--source-change", action="store_true", help="run the source-change experiment on each verifier run")
+    parser.add_argument("--experiment-repair", action="store_true",
+                        help="let the experiment's re-verification REPAIR (extra model calls); default is report-only")
+    parser.add_argument("--inject", choices=("auto", "always", "never"), default="auto")
+    args = parser.parse_args(argv)
+
+    out_dir = Path(args.out_dir)
+
+    def make_pipeline(arm: str):
+        return DocGenPipeline(
+            planner_model=args.planner_model, text_model=args.text_model, image_model="none",
+            integrator_model=args.integrator_model, output_dir=str(out_dir / arm), seed=args.seed,
+            math_verification_enabled=(arm == "verifier"),
+            max_math_repair_rounds=args.max_math_repair_rounds, math_time_budget_s=args.math_time_budget_s,
+        )
+
+    config = {
+        "planner_model": args.planner_model, "text_model": args.text_model, "sample_ids": list(args.ids),
+        "arms": list(args.arms), "iterations": args.iterations, "seed": args.seed,
+        "max_math_repair_rounds": args.max_math_repair_rounds, "math_time_budget_s": args.math_time_budget_s,
+    }
+    items = load_items(Path(args.dataset), args.ids)
+    report = run_pilot(
+        make_pipeline=make_pipeline, items=items, out_dir=out_dir, arms=args.arms, iterations=args.iterations,
+        source_change=args.source_change, repair_in_experiment=args.experiment_repair, inject=args.inject, config=config,
+    )
+    print(f"\nPilot report: {out_dir / 'pilot_report.md'}")
+    print(json.dumps(report["arms"], indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
