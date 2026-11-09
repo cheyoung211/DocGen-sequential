@@ -200,7 +200,7 @@ def test_check_through_the_real_executor_declaring_the_same_missing_source_via_a
         CheckCall(
             artifact=checked_ref,
             constraints=[constraint],
-            context={"recompute": {"r1": {"source_ref": missing_source, "operation": "sum", "observed": 1.0}}},
+            context={"recompute": {"r1": {"source_ref": missing_source, "operation": "sum", "observed": 1.0, "observed_anchor": {"line": 1}}}},
         )
     )
     assert obs.output.evidence[0].outcome.value == "unknown"
@@ -217,16 +217,16 @@ def test_check_runs_fresh_every_time_never_reuses_a_prior_result() -> None:
     passing different recompute values) must reflect the *new* call's
     inputs, not whatever was cached from the first one."""
     store = ArtifactGraphStore()
-    store.add_version("a", ArtifactKind.BLOCK, content="x")
+    store.add_version("a", ArtifactKind.BLOCK, content="Reported values: 1, 999.")
     executor = _executor(store)
     ref = store.latest("a").ref
     constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
 
     first = executor.execute(
-        CheckCall(artifact=ref, constraints=[constraint], context={"recompute": {"r1": {"expected": 1, "observed": 1}}})
+        CheckCall(artifact=ref, constraints=[constraint], context={"recompute": {"r1": {"expected": 1, "observed": 1, "observed_anchor": {"line": 1}}}})
     )
     second = executor.execute(
-        CheckCall(artifact=ref, constraints=[constraint], context={"recompute": {"r1": {"expected": 1, "observed": 999}}})
+        CheckCall(artifact=ref, constraints=[constraint], context={"recompute": {"r1": {"expected": 1, "observed": 999, "observed_anchor": {"line": 1}}}})
     )
     assert first.output.evidence[0].outcome.value == "pass"
     assert second.output.evidence[0].outcome.value == "fail"

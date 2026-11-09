@@ -12,6 +12,31 @@ Explicitly **not** this round, per the plan's own §4 table: B4-B5 (wiring into 
 real `ToolExecutor`/controller loop and a pilot run against a real model) and B6
 (symbolic/logic review) are 순서 4 and 후속, respectively.
 
+## 0. Fixed scope of this stage (2026-11-09 -- supersedes any broader reading below)
+
+| 대상 | 현재 단계의 처리 |
+|---|---|
+| 구조화된 원자료의 합계·비율·백분율 등 | 도구가 원자료에서 독립 재계산해 PASS/FAIL (`observed`가 문서의 정해진 위치에 앵커링된 경우에 한함) |
+| 의미 ID·scope·단위·가정과 실제 사용 위치가 명시된 공유 값 | 지원하는 범위(리터럴 `symbol = number` 재진술)에서 일관성 검사 |
+| 임의의 LaTeX 수식·복잡한 표현·의미적 재사용 | UNKNOWN과 미지원 사유 기록 |
+| 일반 수식 변형·증명 타당성 | 후속 B6에서 확장 |
+
+Consequences, which the code now follows:
+
+1. **The parser is not extended any further.** Regex detection stays a
+   *candidate finder*. A candidate whose right-hand side is not positively
+   confirmed as a bare literal is UNKNOWN; unsupported expressions are allowed
+   to remain, a number read from the leading digits of one is not (§5.11).
+2. **Only inputs the checker can decide with certainty reach it.** Recompute
+   PASS/FAIL requires `expected` computed by the checker from the source
+   artifact AND `observed` tied to a place in the checked document
+   (`observed_anchor`); metadata agreeing with metadata, or with the source
+   while the document says something else, is UNKNOWN (§5.11).
+3. **Generation-side structuring is B4, not done here.** Having the generation
+   step emit (operation, source ref, observed) and *render the document's number
+   from that structure* is what makes the anchor exact by construction; this
+   stage only enforces the checker-side half of that contract.
+
 ## 1. B1 -- scope and `MathClaim` schema
 
 `src/core/math_claims.py`. Three `MathCriterionId` values, never collapsed into one
@@ -891,6 +916,58 @@ in doubt; this was a narrower verification-script bug, not a code
 regression, and is now fixed in this round's own manual checks (and noted
 here so it doesn't recur in a future round's script either).
 
+## 5.11. Review round 11 (2026-11-09, on top of `17a59b4`) -- scope fixed; whitelist replaces the blacklist, recompute `observed` anchored to the document
+
+Not a bug report this time but a scope decision (§0). Two code facts were
+checked against it before changing anything:
+
+1. **The registry's "is the right-hand side fully confirmed" test was still a
+   blacklist.** Ten rounds of "reject this follower too" never converged
+   because the set of things that can follow a number is open-ended. Measured
+   against the committed code, eight followers no round had ever named were
+   accepted as a clean `n=3`: `3'`, `3°`, `3&`, `3@`, `3#`, `3"`, `3?`, and a
+   zero-width space glued to the number. **Fix:** `_is_continuation_at` (reject
+   if the next character is on a list) became `_is_bare_literal_terminated`
+   (accept only if the next thing is on a short list): end of text; a line
+   break outside math; a math span's own closing `$`; `, ; . :` not followed by
+   a digit; `) ] }`; a whitespace-separated letter outside math. Everything
+   else -- including characters nobody has thought of -- is "not confirmed",
+   so the candidate is dropped and the symbol reads UNKNOWN. The operator
+   blacklist, the Unicode-category helper and the `unicodedata` import are
+   deleted. All 60 pre-existing registry tests passed unchanged, i.e. the
+   whitelist rejects a strict superset of what the blacklist rejected.
+2. **Recompute verified metadata, not the document.** `expected` was already
+   recomputed from the source artifact, but `observed` came straight from
+   `context["recompute"][id]["observed"]` and was never looked for in the
+   checked artifact. A document stating `99` with metadata `observed=35.5`
+   against a source summing to 35.5 returned PASS. **Fix:** `_anchor_gate`
+   downgrades a PASS/FAIL to UNKNOWN unless `observed_anchor = {"line": N[,
+   "offset": K]}` points at a standalone numeric literal equal to `observed` in
+   the checked artifact's content. "Standalone" is
+   `shared_value_registry.find_bare_number_tokens`, which applies the same
+   terminator whitelist plus a left-side check (so `35.5` inside `135.5`,
+   `35.5x`, `1,35.5` is not an anchor). The gate runs *after* the verdict, so
+   a withheld verdict keeps the `input_versions`/`missing_inputs` it recorded
+   and a later source change still invalidates it. Applies to both RECOMPUTE
+   modes; direct-comparison mode's `expected` remains caller-trusted (stated in
+   the module docstring) -- only the source mode is "독립 재계산".
+
+**Known limit, stated rather than hidden:** the anchor proves the literal is
+present as a standalone number at that line/offset, not which role it plays
+(`5 + 35.5` anchors 35.5). Closing that needs the number to be *rendered from*
+the structured claim -- B4.
+
+Tests: registry +28 parametrized cases (never-named followers; every legitimate
+terminator still confirms; glued letters / numeric notations / math prose words
+stay unconfirmed); constraint checks +21 (`TestObservedAnchor`: the 99-vs-35.5
+case, anchored PASS and FAIL, missing/wrong/malformed anchor, offset, partial
+tokens, direct mode, no-content artifact, dependency tracking kept). 15 existing
+recompute tests had their placeholder document (`"x"`) replaced by one that
+actually states the observed values, with an explicit `observed_anchor`.
+Mutation check: with the gate disabled 18 of the 21 new tests fail. Full suite
+1277 passed / 50 failed, the same 50 pre-existing failures byte-identical via
+`git stash`.
+
 ## 6. Regression
 
 Pre-existing baseline (before any of B1-B3 existed): 1121 passed / 50 failed.
@@ -905,8 +982,8 @@ registry.py`) -> 90 new, 1211 passed. §5.7: +6 (all in `test_shared_value_
 registry.py`) -> 96 new, 1217 passed. §5.8: +3 (all in `test_shared_value_
 registry.py`) -> 99 new, 1220 passed. §5.9: +4 (all in `test_shared_value_
 registry.py`) -> 103 new, 1224 passed. §5.10: +4 (all in `test_shared_value_
-registry.py`) -> 107 new tests total, 1228 passed, all passing. The exact
+registry.py`) -> 107 new, 1228 passed. §5.11: +49 (28 registry, 21 constraint checks) -> 156 new tests total, 1277 passed, all passing. The exact
 same 50 pre-existing unrelated failures confirmed byte-identical (not just
-count) via `git stash` before/after comparison, across all ten rounds --
+count) via `git stash` before/after comparison, across all eleven rounds --
 same discipline every prior stage in this revision has applied.
 `pyflakes`-clean throughout.

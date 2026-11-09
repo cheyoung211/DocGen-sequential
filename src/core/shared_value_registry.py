@@ -53,7 +53,6 @@ Deliberately narrow, deterministic, and explicit rather than inferential:
 from __future__ import annotations
 
 import re
-import unicodedata
 from typing import Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
@@ -78,25 +77,22 @@ class SharedValueOccurrence(BaseModel):
     line: int
 
 
-#: Punctuation that signals an arithmetic/grouping continuation but is NOT
-#: classified under Unicode category "Sm" (Math Symbol) -- "/" and "*" are
-#: "Po" (Other Punctuation), "(" is "Ps" (Open Punctuation), "-" (ASCII
-#: hyphen-minus) is "Pd" (Dash Punctuation), "[" and "{" are "Ps" too, "!"
-#: (factorial, e.g. "3!") is "Po", and "_" (LaTeX subscript, e.g. "3_0") is
-#: "Pc" (Connector Punctuation) -- "^" (superscript) is NOT listed here
-#: since it is already category "Sk" (Modifier Symbol), covered by the
-#: categorical check below without enumeration; "_" has no such categorical
-#: home (connector punctuation is not a math/modifier symbol), so it is
-#: enumerated here instead, the same way "^"'s own sibling notation would
-#: be if Unicode classified it the same way. Verified empirically via
-#: ``unicodedata.category()``, not assumed. The matching CLOSE brackets
-#: (")", "]", "}") are deliberately NOT included -- a close bracket right
-#: after a number reads as ending a parenthetical remark (``"(as shown,
-#: n = 10)"``), not continuing an expression, the same way a bare trailing
-#: comma or period (one NOT immediately followed by a digit -- see
-#: ``_is_continuation_at``'s own separate check for a thousands-separator
-#: comma like ``1,000``) is not rejected either.
-_NON_SM_CONTINUATION_CHARS = frozenset("/*([{!_-·")
+#: The ONLY characters that may directly follow a restated bare number
+#: (after optional whitespace) without making this module doubt that the
+#: number is the whole right-hand side: clause punctuation ``, ; . :``
+#: (each only when NOT itself followed by a digit -- ``1,000`` / ``10.5.3`` /
+#: ``5:30`` are numeric notations this module does not parse) and the
+#: closing brackets ``) ] }`` (a close bracket ends a parenthetical
+#: remark; it never continues the number). Everything else -- operators,
+#: opening brackets, ``!``, ``_``, ``'``, ``%``, ``|``, a degree sign, a
+#: backslash command, any symbol never seen before -- is NOT on this list,
+#: so it reads as "right-hand side not confirmed" (UNKNOWN) by default.
+#: This is a WHITELIST on purpose: eleven review rounds of extending a
+#: blacklist of continuation characters one report at a time showed that
+#: the set of things that can follow a number is open-ended, while the set
+#: of things that legitimately END one is small and closed.
+_CLAUSE_PUNCTUATION = frozenset(",;.:")
+_CLOSING_BRACKETS = frozenset(")]}")
 
 #: LaTeX environment names (``\begin{name}...\end{name}``) this module
 #: recognizes as math mode -- the common display-math environments, plus
@@ -115,26 +111,6 @@ _MATH_ENVIRONMENTS = frozenset({
     "eqnarray", "eqnarray*",
     "math", "displaymath",
 })
-
-
-def _is_arithmetic_continuation_char(ch: str) -> bool:
-    """True if ``ch`` is a character that, found right after a restated
-    number, means the right-hand side continues into a larger expression
-    rather than ending at that number. A CATEGORICAL check
-    (``unicodedata.category(ch) in ("Sm", "Sk")``) rather than a
-    per-operator blacklist -- "Sm"/"Sk" cover ``+``, ``=``, ``^``, and
-    every common Unicode math operator this function has been asked to
-    reject one at a time across several rounds (``×``, ``÷``, ``±``, the
-    Unicode minus sign ``−``, the dot operator ``⋅``), plus any FUTURE
-    math symbol never explicitly tested for -- the whole point after three
-    straight rounds of "add one more operator" (bare ASCII, then spaced
-    ASCII, then LaTeX commands, then Unicode symbols) is to stop
-    enumerating members of an open-ended set. ``_NON_SM_CONTINUATION_CHARS``
-    only exists because a handful of ordinary ASCII arithmetic/grouping
-    characters are, empirically, NOT classified as math symbols by
-    Unicode itself (see that set's own comment) -- this is the one place
-    enumeration is unavoidable, kept as small as verified necessary."""
-    return ch in _NON_SM_CONTINUATION_CHARS or unicodedata.category(ch) in ("Sm", "Sk")
 
 
 def _find_unescaped(text: str, needle: str, start: int) -> int:
@@ -176,7 +152,7 @@ def _math_spans(text: str) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]
       (``$n = 2 x$`` means ``n = 2 * x``, not "n is 2, for some reason
       named x"), not the ordinary-prose shape that identical text would
       be outside any math delimiter (``n = 10 kg``); see
-      ``_is_continuation_at``'s ``in_math`` parameter.
+      ``_is_bare_literal_terminated``'s ``in_math`` parameter.
     - ``unparseable``: an opening delimiter was found with NO matching
       close anywhere in the rest of ``text``. An EARLIER version of this
       function silently skipped an unmatched opener and let whatever
@@ -293,14 +269,14 @@ _NEWLINE_CHARS = frozenset("\n\r")
 
 
 def _should_skip_whitespace(ch: str, in_math: bool) -> bool:
-    """Whether ``_is_continuation_at`` should skip over ``ch`` while
+    """Whether ``_is_bare_literal_terminated`` should skip over ``ch`` while
     looking for the first non-whitespace character after a restated
     number. CATEGORICAL (``str.isspace()``), not a hand-picked set of
     specific characters -- a prior version only ever recognized the
     exact ASCII/control characters a specific bug report happened to
     name (`` ``, ``\\t``, then ``\\n``), which is the identical
     enumeration mistake this module's own regex rules were already
-    rewritten away from once (see ``_is_arithmetic_continuation_char``'s
+    rewritten away from once (see ``_is_bare_literal_terminated``'s
     docstring) -- so CRLF (``\\r``) and non-breaking spaces (and any
     other Unicode space separator) were silently NOT skipped, hiding
     whatever followed them from this function's checks entirely, the
@@ -308,97 +284,59 @@ def _should_skip_whitespace(ch: str, in_math: bool) -> bool:
     A newline character specifically (``\\n`` or ``\\r``, tracked
     separately via ``_NEWLINE_CHARS`` since ``str.isspace()`` does not
     distinguish them from ordinary spacing) is skipped ONLY when
-    ``in_math`` is true -- see ``_is_continuation_at``'s own docstring for
+    ``in_math`` is true -- see ``_is_bare_literal_terminated``'s own docstring for
     why that distinction still matters outside math mode."""
     if ch in _NEWLINE_CHARS:
         return in_math
     return ch.isspace()
 
 
-def _is_continuation_at(text: str, pos: int, in_math: bool) -> bool:
-    """True if the right-hand side number ending at ``pos`` does NOT stand
-    alone -- i.e. the ENTIRE right-hand side is not a plain literal, so
-    this restatement must not be read as a clean value at all (this
-    function's caller then discards the occurrence instead of reporting
-    a truncated-prefix value, e.g. reading ``n = 2(3)`` as ``n=2`` or
-    ``n = 10x`` as ``n=10``).
+def _is_bare_literal_terminated(text: str, pos: int, in_math: bool) -> bool:
+    """True only if the number ending at ``pos`` is POSITIVELY confirmed to
+    be the whole right-hand side -- i.e. what follows it is one of the few
+    things that legitimately end a bare number. Anything else (including
+    every character nobody has thought of yet) returns False, and the
+    caller then discards the candidate: an unconfirmed right-hand side is
+    UNKNOWN, never a number read from its leading digits.
 
-    Skips leading whitespace at ``pos`` CATEGORICALLY (``str.isspace()``,
-    not a hand-enumerated character set -- this already covers CRLF
-    (``\\r``), NBSP, and every other Unicode space separator, closing a
-    class of gap the same enumeration-by-hand mistake kept reopening for
-    this function's earlier rounds) -- except a newline character
-    (``\\n``/``\\r``) is skipped ONLY when ``in_math`` is true; see
-    ``_should_skip_whitespace``. Then inspects the next character, if any:
+    This replaced a blacklist (``_is_continuation_at``: "reject if the next
+    character is a digit / operator / bracket / backslash / ...") that
+    needed a new entry after nearly every review report. After optional
+    whitespace (``_should_skip_whitespace``), the ONLY accepted
+    continuations are:
 
-    - a digit, or a ``.`` immediately followed by a digit (the number
-      itself was truncated -- an already-consumed-prefix problem);
-    - a backslash (ANY LaTeX command -- blanket rejection, not specific
-      operator names; see ``_occurrence_pattern``'s own history for why);
-    - a ``%`` (a LaTeX comment -- everything from here to the end of the
-      line is hidden from this deterministic scan, so this function
-      cannot know what the right-hand side actually continues into;
-      blanket rejection, the same "don't try to parse it, just admit we
-      can't verify it" response as the backslash rule, never an attempt
-      to actually skip/interpret the comment's content);
-    - an arithmetic/grouping symbol or operator, by category (see
-      ``_is_arithmetic_continuation_char``);
-    - a letter immediately GLUED to the number with NO space at all
-      (``10x``, ``10kg``) -- genuinely ambiguous (a variable-multiplication
-      shorthand, an exponent, or a unit with no delimiter), never guessed
-      at;
-    - a letter separated from the number by a space, but ONLY when
-      ``in_math`` is true (``$n = 2 x$``) -- inside a LaTeX formula there
-      is no such thing as a space-separated "prose word," so the SAME
-      shape that is safely ordinary prose outside math (``n = 10 kg``,
-      ``n = 5 for this example``) is algebraic multiplication inside it,
-      and must not be read as a clean, standalone value either.
+    - end of text, or -- outside math mode only -- a line break (a
+      following markdown bullet is a new line, not part of this number);
+    - inside a confirmed math span, the span's own closing ``$``;
+    - ``, ; . :`` NOT immediately followed by a digit (``1,000``,
+      ``10.5.3``, ``5:30`` are numeric notations this module does not
+      parse), and the closing brackets ``) ] }``;
+    - a letter separated from the number by whitespace, OUTSIDE math mode
+      (ordinary prose: ``n = 5 for this example``, ``n = 10 kg``). A letter
+      glued to the number (``10x``), or any letter inside math mode
+      (``$n = 2 x$`` is multiplication), is not confirmed.
 
-    OUTSIDE math mode, a newline is NEVER skipped -- a markdown ``-``
-    bullet starting the NEXT line must never be misread as a continuation
-    of THIS line's number (this is also why that case is checked with
-    ``in_math=False`` even though it happens to share a character with an
-    operator). INSIDE a confirmed math span, a newline is just ordinary
-    whitespace to LaTeX -- ``n = 2\\n+ 3`` inside ``\\begin{equation}...
-    \\end{equation}`` means ``n = 2 + 3``, the same formula as if it were
-    all on one line, so a continuation on the NEXT line must be detected
-    exactly as if it were space-separated on the SAME line.
-
-    End of string, a BARE comma (one not immediately followed by a
-    digit -- see the thousands-separator check below), a sentence-ending
-    period with nothing (or a non-digit) after it, or an ordinary
-    space-separated word OUTSIDE math mode are all "not a continuation" --
-    the number is the whole right-hand side."""
+    Math-mode closers other than ``$`` (``\\)``, ``\\]``, ``\\end{...}``)
+    are backslash commands and therefore NOT confirmed -- a deliberate
+    recall loss; recognizing a span's own closer is a possible later
+    refinement, not needed to block wrong PASSes."""
     i = pos
     while i < len(text) and _should_skip_whitespace(text[i], in_math):
         i += 1
     glued = i == pos
     if i >= len(text):
-        return False
+        return True
     ch = text[i]
-    if ch.isdigit():
+    if ch in _NEWLINE_CHARS:
         return True
-    if ch == "." and i + 1 < len(text) and text[i + 1].isdigit():
+    if in_math and ch == "$":
         return True
-    if ch == "," and i + 1 < len(text) and text[i + 1].isdigit():
-        # A comma immediately followed by a digit is a thousands-
-        # separator attempt ("1,000") -- an unsupported numeric literal
-        # format this module does not parse, never a continuation of a
-        # SEPARATE value the way "10, m = 5" (comma then a space, used
-        # throughout this module's own tests to separate two different
-        # symbols' definitions on one line) is. The regex already
-        # captured only "1" from "1,000" (it is not part of ``\d+``), so
-        # without this check the truncated "1" would silently read as a
-        # clean value instead of "this notation is not supported."
+    if ch in _CLAUSE_PUNCTUATION:
+        return not (i + 1 < len(text) and text[i + 1].isdigit())
+    if ch in _CLOSING_BRACKETS:
         return True
-    if ch == "\\":
-        return True
-    if ch == "%":
-        return True
-    if _is_arithmetic_continuation_char(ch):
-        return True
-    if ch.isalpha() and (glued or in_math):
-        return True
+    if ch.isalpha():
+        return not glued and not in_math
     return False
 
 
@@ -412,7 +350,7 @@ def _occurrence_pattern(symbol: str) -> "re.Pattern[str]":
     Captures a plain (optionally signed, optionally decimal) number
     greedily -- whether the ENTIRE right-hand side is actually just that
     bare literal (vs. continuing into a larger expression) is decided
-    separately, by ``_is_continuation_at`` on the matched text, not by
+    separately, by ``_is_bare_literal_terminated`` on the matched text, not by
     this pattern itself; see that function for why, and ``find_symbol_
     value_occurrences`` for how the two combine."""
     escaped = re.escape(symbol)
@@ -435,7 +373,7 @@ def find_symbol_value_occurrences(text: str, symbol: str) -> List[SharedValueOcc
     a right-hand side that isn't a plain (optionally signed, optionally
     decimal) literal number is simply not matched, never guessed at (a
     match whose right-hand side continues into a larger expression --
-    checked via ``_is_continuation_at`` immediately after the matched
+    checked via ``_is_bare_literal_terminated`` immediately after the matched
     number -- is discarded here rather than reported as a truncated-prefix
     value; no backtracking/retry with fewer digits is attempted, so e.g.
     ``n = 10.5.3`` yields zero occurrences, never a fallback ``10``). A
@@ -450,7 +388,7 @@ def find_symbol_value_occurrences(text: str, symbol: str) -> List[SharedValueOcc
         if _is_within_math_span(match.end(), unparseable_spans):
             continue
         in_math = _is_within_math_span(match.end(), confirmed_spans)
-        if _is_continuation_at(text, match.end(), in_math):
+        if not _is_bare_literal_terminated(text, match.end(), in_math):
             continue
         line = text.count("\n", 0, match.start()) + 1
         line_start = text.rfind("\n", 0, match.start()) + 1
@@ -465,6 +403,54 @@ def find_symbol_value_occurrences(text: str, symbol: str) -> List[SharedValueOcc
             )
         )
     return occurrences
+
+
+class BareNumberToken(BaseModel):
+    """One standalone numeric literal found in rendered text: a number
+    whose both ends are confirmed (see ``find_bare_number_tokens``)."""
+
+    value: float
+    raw: str
+    line: int
+    start: int
+
+
+#: A number is only a standalone token if it is not glued to the left to
+#: part of a larger token: a word character (``x35``, ``a_3``), a decimal
+#: point or thousands comma (``1,35``), a backslash command, a ``^``/``-``
+#: operand position (``5-3`` is a subtraction, not the number 3).
+_BARE_NUMBER_PATTERN = re.compile(r"(?<![\w.,\\^-])(?P<value>-?\d+(?:\.\d+)?)")
+
+
+def find_bare_number_tokens(text: str) -> List[BareNumberToken]:
+    """Every standalone numeric literal in ``text``, each with its
+    1-indexed line and absolute character offset. A candidate is kept only
+    if BOTH ends are confirmed: the left side is not glued to a larger
+    token (``_BARE_NUMBER_PATTERN``) and the right side passes the same
+    positive terminator whitelist ``find_symbol_value_occurrences`` uses
+    (``_is_bare_literal_terminated``); candidates inside an unparseable
+    math span are dropped. Used to tie a claimed observed value to the
+    document that supposedly states it -- it proves the literal appears
+    as a standalone number at that place, NOT which role it plays in the
+    sentence (rendering the number from a structured claim, so that role
+    is known by construction, is the generation stage's job, B4)."""
+    confirmed_spans, unparseable_spans = _math_spans(text)
+    tokens: List[BareNumberToken] = []
+    for match in _BARE_NUMBER_PATTERN.finditer(text):
+        if _is_within_math_span(match.end(), unparseable_spans):
+            continue
+        in_math = _is_within_math_span(match.end(), confirmed_spans)
+        if not _is_bare_literal_terminated(text, match.end(), in_math):
+            continue
+        tokens.append(
+            BareNumberToken(
+                value=float(match.group("value")),
+                raw=match.group("value"),
+                line=text.count("\n", 0, match.start()) + 1,
+                start=match.start(),
+            )
+        )
+    return tokens
 
 
 class SharedValueCheckConfig(BaseModel):
@@ -873,6 +859,8 @@ def check_shared_value_consistency(
 
 __all__ = [
     "NUMERIC_MATCH_TOLERANCE",
+    "BareNumberToken",
+    "find_bare_number_tokens",
     "SharedValueOccurrence",
     "find_symbol_value_occurrences",
     "SharedValueCheckConfig",

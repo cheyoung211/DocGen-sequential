@@ -53,6 +53,23 @@ Covers two of ``ConstraintKind``'s four families this stage:
      genuinely recomputed from a versioned artifact here, not merely
      handed in.
 
+  **Both modes need the observed value anchored in the document
+  (Stage 3 scope fixing, 2026-11-09).** A PASS/FAIL is a claim about the
+  checked artifact, so ``observed`` -- which arrives as caller metadata --
+  must be tied to the document: ``values["observed_anchor"] = {"line": N
+  [, "offset": K]}`` plus a standalone numeric literal equal to
+  ``observed`` at that place in the checked artifact's content
+  (``shared_value_registry.find_bare_number_tokens``). Without it the
+  verdict is withheld as UNKNOWN: recomputing ``expected`` from a source
+  and comparing it to metadata the document may not even state verifies
+  nothing about the document. The anchor shows the literal is present as a
+  standalone number there, not what role it plays in the sentence --
+  rendering the number from a structured claim (operation, source ref,
+  observed), so the role is known by construction, is the generation
+  stage's job (B4). Direct-comparison mode's ``expected`` is
+  caller-trusted, not independently recomputed; only the source mode earns
+  "독립 재계산".
+
   Both modes resolve every artifact ref the verdict actually consulted --
   ``constraint.applies_to`` merged with whichever mode-specific ref(s) the
   caller additionally supplies (direct mode: ``source_refs``; recompute
@@ -102,7 +119,11 @@ from src.core.dependency_verifier import (
     _verify_must_reference,
     _verify_shared_value_relation,
 )
-from src.core.shared_value_registry import SharedValueCheckConfig
+from src.core.shared_value_registry import (
+    NUMERIC_MATCH_TOLERANCE,
+    SharedValueCheckConfig,
+    find_bare_number_tokens,
+)
 from src.core.schemas import (
     ArtifactRef,
     CheckOutcome,
@@ -506,8 +527,11 @@ class BasicConstraintChecker:
         round_to = values.get("round_to")
 
         if "source_ref" in values and "operation" in values:
-            return self._check_recompute_from_source(
-                constraint, artifact, values, observed, tolerance, tolerance_mode, round_to
+            return self._anchor_gate(
+                constraint, artifact, values, observed,
+                self._check_recompute_from_source(
+                    constraint, artifact, values, observed, tolerance, tolerance_mode, round_to
+                ),
             )
 
         if "expected" in values:
@@ -527,10 +551,13 @@ class BasicConstraintChecker:
                 for ref in raw_source_refs
             ]
             input_versions, missing_inputs = self._resolve_input_refs(constraint, source_refs)
-            return self._recompute_verdict(
-                constraint, artifact, expected=expected, observed=observed, tolerance=tolerance,
-                input_versions=input_versions, missing_inputs=missing_inputs, mode="comparison",
-                tolerance_mode=tolerance_mode, round_to=round_to,
+            return self._anchor_gate(
+                constraint, artifact, values, observed,
+                self._recompute_verdict(
+                    constraint, artifact, expected=expected, observed=observed, tolerance=tolerance,
+                    input_versions=input_versions, missing_inputs=missing_inputs, mode="comparison",
+                    tolerance_mode=tolerance_mode, round_to=round_to,
+                ),
             )
 
         return Evidence(
@@ -542,6 +569,87 @@ class BasicConstraintChecker:
                 f"context['recompute'][{constraint.constraint_id!r}]"
             ),
             unknown_reason=UnknownReason.NOT_CHECKED,
+        )
+
+    def _anchor_gate(
+        self,
+        constraint: Constraint,
+        artifact: ArtifactRef,
+        values: Dict[str, Any],
+        observed: float,
+        evidence: Evidence,
+    ) -> Evidence:
+        """A PASS/FAIL about the DOCUMENT is only legitimate if ``observed``
+        is actually what the document says. ``observed`` arrives as caller
+        metadata; without this gate a document stating ``99`` with metadata
+        ``observed=35.5`` PASSed a recompute of 35.5, i.e. the check
+        verified metadata against source, never the document. A PASS or
+        FAIL verdict therefore requires ``values["observed_anchor"] =
+        {"line": N[, "offset": K]}`` and a standalone numeric literal equal
+        to ``observed`` at that place in the checked artifact's content
+        (``find_bare_number_tokens`` -- both ends confirmed, so a prefix of
+        ``35.5x`` or ``1,000`` is not a match). Otherwise the verdict is
+        downgraded to UNKNOWN. UNKNOWN verdicts pass through untouched
+        (they already make no claim), keeping the ``input_versions`` /
+        ``missing_inputs`` the verdict recorded so a later source change
+        still invalidates them. The anchor proves the number appears there
+        as a standalone literal, not what role it plays in the sentence;
+        rendering the number from the structured claim (B4) is what closes
+        that."""
+        if evidence.outcome == CheckOutcome.UNKNOWN:
+            return evidence
+
+        problem = self._observed_anchor_problem(artifact, values, observed)
+        if problem is None:
+            line = values["observed_anchor"]["line"]
+            return evidence.model_copy(
+                update={"detail": f"{evidence.detail} [observed anchored at line {line} of {artifact.artifact_id}@v{artifact.version}]"}
+            )
+        detail, reason = problem
+        return evidence.model_copy(
+            update={
+                "outcome": CheckOutcome.UNKNOWN,
+                "unknown_reason": reason,
+                "detail": f"{detail} (would-be verdict {evidence.outcome.value} withheld: {evidence.detail})",
+            }
+        )
+
+    def _observed_anchor_problem(
+        self, artifact: ArtifactRef, values: Dict[str, Any], observed: float
+    ) -> Optional[Tuple[str, UnknownReason]]:
+        anchor = values.get("observed_anchor")
+        if anchor is None:
+            return (
+                "observed is not anchored to the checked document -- supply "
+                "context['recompute'][...]['observed_anchor'] = {'line': N}",
+                UnknownReason.NOT_CHECKED,
+            )
+        line = anchor.get("line") if isinstance(anchor, dict) else None
+        offset = anchor.get("offset") if isinstance(anchor, dict) else None
+        if isinstance(line, bool) or not isinstance(line, int) or line < 1 or (
+            offset is not None and (isinstance(offset, bool) or not isinstance(offset, int) or offset < 0)
+        ):
+            return (
+                f"observed_anchor {anchor!r} is malformed (need {{'line': int>=1[, 'offset': int>=0]}})",
+                UnknownReason.NOT_REPRESENTABLE,
+            )
+        stored = self._store.get_version(artifact.artifact_id, artifact.version)
+        if stored is None or stored.content is None:
+            return (
+                f"checked artifact {artifact.artifact_id}@v{artifact.version} has no content to anchor observed in",
+                UnknownReason.MISSING_DEPENDENCY,
+            )
+        for token in find_bare_number_tokens(stored.content):
+            if (
+                token.line == line
+                and abs(token.value - observed) <= NUMERIC_MATCH_TOLERANCE
+                and (offset is None or token.start == offset)
+            ):
+                return None
+        return (
+            f"no standalone number equal to observed={observed} at line {line}"
+            f"{'' if offset is None else f' offset {offset}'} of {artifact.artifact_id}@v{artifact.version}",
+            UnknownReason.NOT_CHECKED,
         )
 
     def _check_recompute_from_source(

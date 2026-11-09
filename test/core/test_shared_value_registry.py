@@ -768,3 +768,59 @@ def test_a_glued_subscript_right_hand_side_is_not_truncated_to_its_base():
         config=_config(relevant_symbols=["n"]),
     )
     assert record.outcome == CheckOutcome.UNKNOWN
+
+
+# --- Stage 3 scope fixing (2026-11-09): whitelist, not blacklist -----------
+
+
+import pytest
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "n = 3'",          # prime / derivative
+        "n = 3°",          # degree sign
+        "n = 3&",
+        "n = 3@",
+        "n = 3#",
+        'n = 3"',
+        "n = 3?",
+        "n = 3 '",
+        "n = 3​",     # zero-width space glued to the number
+        "$n = 3'$",        # same inside math
+        "$n = 3?$",
+    ],
+)
+def test_a_follower_no_earlier_round_ever_named_is_not_a_confirmed_value(text):
+    # The previous blacklist accepted every one of these as a clean n=3,
+    # because none of them was on its hand-grown list. A bare number is
+    # only confirmed when what follows it is a known terminator.
+    assert find_symbol_value_occurrences(text, "n") == []
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("n = 3", 3.0),                          # end of text
+        ("n = 3\nnext line", 3.0),               # line break outside math
+        ("n = 3, m = 4", 3.0),                   # clause comma
+        ("n = 3; m = 4", 3.0),
+        ("n = 3. Next sentence", 3.0),
+        ("n = 3: the count", 3.0),
+        ("(n = 3)", 3.0),                        # closing brackets
+        ("[n = 3]", 3.0),
+        ("{n = 3}", 3.0),
+        ("n = 3 apples", 3.0),                   # prose word after a space
+        ("$n = 3$", 3.0),                        # math span's own closer
+        ("$$n = 3$$", 3.0),
+    ],
+)
+def test_every_legitimate_terminator_still_confirms_a_bare_number(text, expected):
+    occurrences = find_symbol_value_occurrences(text, "n")
+    assert [o.value for o in occurrences] == [expected]
+
+
+@pytest.mark.parametrize("text", ["n = 3x", "n = 3.5.1", "n = 3,5", "n = 3:30", "$n = 3 apples$"])
+def test_glued_letters_numeric_notations_and_math_prose_words_stay_unconfirmed(text):
+    assert find_symbol_value_occurrences(text, "n") == []

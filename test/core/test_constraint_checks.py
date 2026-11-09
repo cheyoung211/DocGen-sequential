@@ -18,10 +18,16 @@ from src.core.schemas import (
     UnknownReason,
 )
 
+#: A checked document that actually STATES every observed value the recompute
+#: tests below claim, on line 1. A recompute verdict is only about the document
+#: if ``observed`` is anchored in it (``observed_anchor``), so these fixtures can
+#: no longer use a placeholder document like ``"x"``.
+_DOC_STATING_OBSERVED = "Reported values: 0.0, 0.5, 1, 1.0, 2.01, 3.0, 4.0, 6.0, 9.0, 10.0, 10.04, 25.0, 35.5, 999.0, 1009.0, 1020.0."
+
 
 def _store_with_one_artifact(artifact_id: str = "a") -> tuple[ArtifactGraphStore, ArtifactRef]:
     store = ArtifactGraphStore()
-    store.add_version(artifact_id, ArtifactKind.BLOCK, content="content")
+    store.add_version(artifact_id, ArtifactKind.BLOCK, content=_DOC_STATING_OBSERVED)
     return store, store.latest(artifact_id).ref
 
 
@@ -100,7 +106,7 @@ def test_recompute_matches_within_tolerance() -> None:
     checker = BasicConstraintChecker(store)
     constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="sum")
     evidence = checker.check(
-        checked, [constraint], context={"recompute": {"r1": {"expected": 10.0, "observed": 10.04, "tolerance": 0.05}}}
+        checked, [constraint], context={"recompute": {"r1": {"expected": 10.0, "observed": 10.04, "observed_anchor": {"line": 1}, "tolerance": 0.05}}}
     )
     assert evidence[0].outcome == CheckOutcome.PASS
 
@@ -110,7 +116,7 @@ def test_recompute_fails_outside_tolerance() -> None:
     checker = BasicConstraintChecker(store)
     constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="sum")
     evidence = checker.check(
-        checked, [constraint], context={"recompute": {"r1": {"expected": 10.0, "observed": 9.0}}}
+        checked, [constraint], context={"recompute": {"r1": {"expected": 10.0, "observed": 9.0, "observed_anchor": {"line": 1}}}}
     )
     assert evidence[0].outcome == CheckOutcome.FAIL
     assert "9.0" in evidence[0].detail and "10.0" in evidence[0].detail
@@ -271,7 +277,7 @@ def test_direct_comparison_mode_tracks_applies_to_even_without_source_refs_in_co
     constraint = Constraint(
         constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x", applies_to=[src_ref]
     )
-    evidence = checker.check(checked, [constraint], context={"recompute": {"r1": {"expected": 3.0, "observed": 3.0}}})
+    evidence = checker.check(checked, [constraint], context={"recompute": {"r1": {"expected": 3.0, "observed": 3.0, "observed_anchor": {"line": 1}}}})
     assert evidence[0].outcome == CheckOutcome.PASS
     assert evidence[0].input_versions == [src_ref]
 
@@ -292,7 +298,7 @@ def test_direct_comparison_mode_declaring_the_same_missing_source_via_applies_to
     evidence = checker.check(
         checked,
         [constraint],
-        context={"recompute": {"r1": {"expected": 3.0, "observed": 3.0, "source_refs": [missing_source]}}},
+        context={"recompute": {"r1": {"expected": 3.0, "observed": 3.0, "observed_anchor": {"line": 1}, "source_refs": [missing_source]}}},
     )
     assert evidence[0].outcome == CheckOutcome.PASS  # the comparison itself still runs
     assert evidence[0].input_versions == []  # not on both lists
@@ -312,7 +318,7 @@ def test_direct_comparison_mode_merges_applies_to_and_source_refs_without_duplic
     evidence = checker.check(
         checked,
         [constraint],
-        context={"recompute": {"r1": {"expected": 3.0, "observed": 3.0, "source_refs": [ref_a, ref_b]}}},
+        context={"recompute": {"r1": {"expected": 3.0, "observed": 3.0, "observed_anchor": {"line": 1}, "source_refs": [ref_a, ref_b]}}},
     )
     assert evidence[0].outcome == CheckOutcome.PASS
     assert evidence[0].input_versions == [ref_a, ref_b]  # ref_a from applies_to, not duplicated
@@ -327,7 +333,7 @@ class TestRecomputeFromSource:
 
     def _store_with_source(self, content: str = "[10, 20, 5.5]"):
         store = ArtifactGraphStore()
-        store.add_version("checked", ArtifactKind.BLOCK, content="x")
+        store.add_version("checked", ArtifactKind.BLOCK, content=_DOC_STATING_OBSERVED)
         store.add_version("data_1", ArtifactKind.SOURCE_DATA, content=content)
         return store, store.latest("checked").ref, store.latest("data_1").ref
 
@@ -338,7 +344,7 @@ class TestRecomputeFromSource:
         evidence = checker.check(
             checked,
             [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 35.5, "tolerance": 0.01}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 35.5, "observed_anchor": {"line": 1}, "tolerance": 0.01}}},
         )
         assert evidence[0].outcome == CheckOutcome.PASS
         assert evidence[0].input_versions == [source_ref]
@@ -351,7 +357,7 @@ class TestRecomputeFromSource:
         evidence = checker.check(
             checked,
             [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 999.0}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 999.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.FAIL
 
@@ -362,7 +368,7 @@ class TestRecomputeFromSource:
         evidence = checker.check(
             checked,
             [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "average", "observed": 1.0}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "average", "observed": 1.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
@@ -375,7 +381,7 @@ class TestRecomputeFromSource:
         evidence = checker.check(
             checked,
             [constraint],
-            context={"recompute": {"r1": {"source_ref": ghost_ref, "operation": "sum", "observed": 1.0}}},
+            context={"recompute": {"r1": {"source_ref": ghost_ref, "operation": "sum", "observed": 1.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.MISSING_DEPENDENCY
@@ -404,7 +410,7 @@ class TestRecomputeFromSource:
         evidence = checker.check(
             checked,
             [constraint],
-            context={"recompute": {"r1": {"source_ref": missing_source, "operation": "sum", "observed": 1.0}}},
+            context={"recompute": {"r1": {"source_ref": missing_source, "operation": "sum", "observed": 1.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.MISSING_DEPENDENCY
@@ -426,7 +432,7 @@ class TestRecomputeFromSource:
         evidence = checker.check(
             checked,
             [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 35.5, "tolerance": 0.01}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 35.5, "observed_anchor": {"line": 1}, "tolerance": 0.01}}},
         )
         assert evidence[0].outcome == CheckOutcome.PASS
         assert evidence[0].input_versions == [extra_ref, source_ref]
@@ -438,7 +444,7 @@ class TestRecomputeFromSource:
         evidence = checker.check(
             checked,
             [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 1.0}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 1.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
@@ -454,7 +460,7 @@ class TestRecomputeFromSource:
         evidence = checker.check(
             checked,
             [constraint],
-            context={"recompute": {"r1": {"expected": 10.0, "observed": 10.0, "source_refs": [source_ref]}}},
+            context={"recompute": {"r1": {"expected": 10.0, "observed": 10.0, "observed_anchor": {"line": 1}, "source_refs": [source_ref]}}},
         )
         assert evidence[0].outcome == CheckOutcome.PASS
         assert evidence[0].input_versions == [source_ref]
@@ -468,7 +474,7 @@ class TestRecomputeInputRobustness:
 
     def _store_with_source(self, content: str = "[1, 2, 3]"):
         store = ArtifactGraphStore()
-        store.add_version("checked", ArtifactKind.BLOCK, content="x")
+        store.add_version("checked", ArtifactKind.BLOCK, content=_DOC_STATING_OBSERVED)
         store.add_version("data_1", ArtifactKind.SOURCE_DATA, content=content)
         return store, store.latest("checked").ref, store.latest("data_1").ref
 
@@ -479,7 +485,7 @@ class TestRecomputeInputRobustness:
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "sum", "observed": "not-a-number",
+                "source_ref": source_ref, "operation": "sum", "observed": "not-a-number", "observed_anchor": {"line": 1},
             }}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
@@ -492,7 +498,7 @@ class TestRecomputeInputRobustness:
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "sum", "observed": 6.0, "tolerance": "oops",
+                "source_ref": source_ref, "operation": "sum", "observed": 6.0, "observed_anchor": {"line": 1}, "tolerance": "oops",
             }}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
@@ -504,7 +510,7 @@ class TestRecomputeInputRobustness:
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         evidence = checker.check(
             checked, [constraint],
-            context={"recompute": {"r1": {"expected": "oops", "observed": 1.0}}},
+            context={"recompute": {"r1": {"expected": "oops", "observed": 1.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
@@ -516,7 +522,7 @@ class TestRecomputeInputRobustness:
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "sum", "observed": float("nan"),
+                "source_ref": source_ref, "operation": "sum", "observed": float("nan"), "observed_anchor": {"line": 1},
             }}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
@@ -528,7 +534,7 @@ class TestRecomputeInputRobustness:
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         evidence = checker.check(
             checked, [constraint],
-            context={"recompute": {"r1": {"expected": float("inf"), "observed": float("inf")}}},
+            context={"recompute": {"r1": {"expected": float("inf"), "observed": float("inf"), "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
@@ -539,7 +545,7 @@ class TestRecomputeInputRobustness:
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         evidence = checker.check(
             checked, [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 4.0}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 4.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
@@ -551,7 +557,7 @@ class TestRecomputeInputRobustness:
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "sum", "observed": 6.0, "round_to": "two",
+                "source_ref": source_ref, "operation": "sum", "observed": 6.0, "observed_anchor": {"line": 1}, "round_to": "two",
             }}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
@@ -568,7 +574,7 @@ class TestRecomputeInputRobustness:
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         evidence = checker.check(
             checked, [constraint],
-            context={"recompute": {"r1": {"observed": "1/0", "expected": 1.0}}},
+            context={"recompute": {"r1": {"observed": "1/0", "observed_anchor": {"line": 1}, "expected": 1.0}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
@@ -579,10 +585,106 @@ class TestRecomputeInputRobustness:
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         evidence = checker.check(
             checked, [constraint],
-            context={"recompute": {"r1": {"observed": 1.0, "expected": "1/0"}}},
+            context={"recompute": {"r1": {"observed": 1.0, "observed_anchor": {"line": 1}, "expected": "1/0"}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
+
+
+class TestObservedAnchor:
+    """Stage 3 scope fixing (2026-11-09): a recompute PASS/FAIL is a claim
+    about the DOCUMENT, so ``observed`` must be tied to a place in the
+    checked artifact's content -- ``expected`` being recomputed from the
+    source is not enough if ``observed`` is just caller metadata."""
+
+    def _check(self, document, values, source="[10, 20, 5.5]", mode="source"):
+        store = ArtifactGraphStore()
+        store.add_version("checked", ArtifactKind.BLOCK, content=document)
+        store.add_version("data_1", ArtifactKind.SOURCE_DATA, content=source)
+        checked, source_ref = store.latest("checked").ref, store.latest("data_1").ref
+        base = {"source_ref": source_ref, "operation": "sum"} if mode == "source" else {"expected": 35.5}
+        constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
+        return BasicConstraintChecker(store).check(
+            checked, [constraint], context={"recompute": {"r1": {**base, **values}}}
+        )[0]
+
+    def test_metadata_matching_the_source_does_not_pass_a_document_that_says_something_else(self) -> None:
+        # The motivating case: source sums to 35.5, metadata claims 35.5,
+        # but the DOCUMENT says 99. Verifying metadata against source
+        # would PASS; the document is wrong.
+        evidence = self._check("The total is 99.", {"observed": 35.5, "observed_anchor": {"line": 1}})
+        assert evidence.outcome == CheckOutcome.UNKNOWN
+        assert evidence.unknown_reason == UnknownReason.NOT_CHECKED
+        assert "withheld" in evidence.detail
+
+    def test_anchored_observed_passes(self) -> None:
+        evidence = self._check("The total is 35.5.", {"observed": 35.5, "observed_anchor": {"line": 1}})
+        assert evidence.outcome == CheckOutcome.PASS
+        assert "anchored at line 1" in evidence.detail
+
+    def test_anchored_wrong_figure_fails(self) -> None:
+        evidence = self._check("The total is 99.", {"observed": 99.0, "observed_anchor": {"line": 1}})
+        assert evidence.outcome == CheckOutcome.FAIL
+
+    def test_missing_anchor_withholds_even_a_numerically_matching_verdict(self) -> None:
+        evidence = self._check("The total is 35.5.", {"observed": 35.5})
+        assert evidence.outcome == CheckOutcome.UNKNOWN
+        assert evidence.unknown_reason == UnknownReason.NOT_CHECKED
+
+    def test_unanchored_mismatch_is_not_a_fail_either(self) -> None:
+        # No claim about the document can be made, in either direction.
+        evidence = self._check("The total is 35.5.", {"observed": 99.0})
+        assert evidence.outcome == CheckOutcome.UNKNOWN
+
+    def test_wrong_line_is_not_anchored(self) -> None:
+        evidence = self._check("intro\nThe total is 35.5.", {"observed": 35.5, "observed_anchor": {"line": 1}})
+        assert evidence.outcome == CheckOutcome.UNKNOWN
+
+    def test_correct_second_line_is_anchored(self) -> None:
+        evidence = self._check("intro\nThe total is 35.5.", {"observed": 35.5, "observed_anchor": {"line": 2}})
+        assert evidence.outcome == CheckOutcome.PASS
+
+    def test_offset_must_match_when_given(self) -> None:
+        doc = "The total is 35.5."
+        offset = doc.index("35.5")
+        ok = self._check(doc, {"observed": 35.5, "observed_anchor": {"line": 1, "offset": offset}})
+        bad = self._check(doc, {"observed": 35.5, "observed_anchor": {"line": 1, "offset": offset + 1}})
+        assert ok.outcome == CheckOutcome.PASS
+        assert bad.outcome == CheckOutcome.UNKNOWN
+
+    @pytest.mark.parametrize("document", ["The total is 135.5.", "The total is 35.5x.", "The total is 1,35.5.", "The total is 35.50.1"])
+    def test_a_number_that_is_only_part_of_a_larger_token_is_not_an_anchor(self, document) -> None:
+        evidence = self._check(document, {"observed": 35.5, "observed_anchor": {"line": 1}})
+        assert evidence.outcome == CheckOutcome.UNKNOWN
+
+    @pytest.mark.parametrize("anchor", [{"line": 0}, {"line": True}, {"line": "1"}, {"offset": 3}, "line 1", {"line": 1, "offset": -1}])
+    def test_a_malformed_anchor_is_unknown_not_representable(self, anchor) -> None:
+        evidence = self._check("The total is 35.5.", {"observed": 35.5, "observed_anchor": anchor})
+        assert evidence.outcome == CheckOutcome.UNKNOWN
+        assert evidence.unknown_reason == UnknownReason.NOT_REPRESENTABLE
+
+    def test_direct_comparison_mode_needs_the_anchor_too(self) -> None:
+        anchored = self._check("The total is 35.5.", {"observed": 35.5, "observed_anchor": {"line": 1}}, mode="direct")
+        unanchored = self._check("The total is 35.5.", {"observed": 35.5}, mode="direct")
+        assert anchored.outcome == CheckOutcome.PASS
+        assert unanchored.outcome == CheckOutcome.UNKNOWN
+
+    def test_a_checked_artifact_without_content_cannot_anchor(self) -> None:
+        store = ArtifactGraphStore()
+        store.add_version("checked", ArtifactKind.BLOCK, content=None)
+        store.add_version("data_1", ArtifactKind.SOURCE_DATA, content="[35.5]")
+        checked, source_ref = store.latest("checked").ref, store.latest("data_1").ref
+        constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
+        evidence = BasicConstraintChecker(store).check(
+            checked, [constraint],
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 35.5, "observed_anchor": {"line": 1}}}},
+        )[0]
+        assert evidence.outcome == CheckOutcome.UNKNOWN
+        assert evidence.unknown_reason == UnknownReason.MISSING_DEPENDENCY
+
+    def test_withheld_verdict_keeps_the_source_dependency_for_later_invalidation(self) -> None:
+        evidence = self._check("The total is 99.", {"observed": 35.5, "observed_anchor": {"line": 1}})
+        assert [r.artifact_id for r in evidence.input_versions] == ["data_1"]
 
 
 class TestRecomputeOperationsB2:
@@ -592,28 +694,32 @@ class TestRecomputeOperationsB2:
 
     def _store_with_source(self, content: str):
         store = ArtifactGraphStore()
-        store.add_version("checked", ArtifactKind.BLOCK, content="x")
+        store.add_version("checked", ArtifactKind.BLOCK, content=_DOC_STATING_OBSERVED)
         store.add_version("data_1", ArtifactKind.SOURCE_DATA, content=content)
         return store, store.latest("checked").ref, store.latest("data_1").ref
 
     def test_power_operation_catches_gold_labeling_sample_001(self) -> None:
         # 0.998^999 miscalculated -- exactly the motivating repro.
+        correct_observed = 0.998 ** 999
         store, checked, source_ref = self._store_with_source("[0.998, 999]")
+        # the document states both the wrong and the correct figure (on line
+        # 1), so each claim below is genuinely anchored in it
+        store.add_version("checked", ArtifactKind.BLOCK, content=f"Reported values: 0.5, {correct_observed!r}.")
+        checked = store.latest("checked").ref
         checker = BasicConstraintChecker(store)
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         wrong_observed = 0.5  # a wrong claimed result
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "power", "observed": wrong_observed, "tolerance": 0.001,
+                "source_ref": source_ref, "operation": "power", "observed": wrong_observed, "observed_anchor": {"line": 1}, "tolerance": 0.001,
             }}},
         )
         assert evidence[0].outcome == CheckOutcome.FAIL
-        correct_observed = 0.998 ** 999
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "power", "observed": correct_observed, "tolerance": 1e-6,
+                "source_ref": source_ref, "operation": "power", "observed": correct_observed, "observed_anchor": {"line": 1}, "tolerance": 1e-6,
             }}},
         )
         assert evidence[0].outcome == CheckOutcome.PASS
@@ -625,7 +731,7 @@ class TestRecomputeOperationsB2:
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "percentage_change", "observed": 25.0, "tolerance": 0.01,
+                "source_ref": source_ref, "operation": "percentage_change", "observed": 25.0, "observed_anchor": {"line": 1}, "tolerance": 0.01,
             }}},
         )
         assert evidence[0].outcome == CheckOutcome.PASS
@@ -636,7 +742,7 @@ class TestRecomputeOperationsB2:
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         evidence = checker.check(
             checked, [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "ratio", "observed": 0.5}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "ratio", "observed": 0.5, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
@@ -647,7 +753,7 @@ class TestRecomputeOperationsB2:
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         evidence = checker.check(
             checked, [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "ratio", "observed": 1.0}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "ratio", "observed": 1.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
@@ -659,7 +765,7 @@ class TestRecomputeOperationsB2:
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "sum", "observed": 1.0, "tolerance": 1e-9,
+                "source_ref": source_ref, "operation": "sum", "observed": 1.0, "observed_anchor": {"line": 1}, "tolerance": 1e-9,
             }}},
         )
         assert evidence[0].outcome == CheckOutcome.PASS
@@ -670,7 +776,7 @@ class TestRecomputeOperationsB2:
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         evidence = checker.check(
             checked, [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 3.0}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 3.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
@@ -681,7 +787,7 @@ class TestRecomputeOperationsB2:
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         evidence = checker.check(
             checked, [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 1.0}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 1.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.SOLVER_TIMEOUT
@@ -695,7 +801,7 @@ class TestRecomputeOperationsB2:
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "sum", "observed": 2.01,
+                "source_ref": source_ref, "operation": "sum", "observed": 2.01, "observed_anchor": {"line": 1},
                 "tolerance": 0.0, "round_to": 2,
             }}},
         )
@@ -709,7 +815,7 @@ class TestRecomputeOperationsB2:
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "sum", "observed": 1009.0,
+                "source_ref": source_ref, "operation": "sum", "observed": 1009.0, "observed_anchor": {"line": 1},
                 "tolerance": 0.01, "tolerance_mode": "relative",
             }}},
         )
@@ -717,7 +823,7 @@ class TestRecomputeOperationsB2:
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "sum", "observed": 1020.0,
+                "source_ref": source_ref, "operation": "sum", "observed": 1020.0, "observed_anchor": {"line": 1},
                 "tolerance": 0.01, "tolerance_mode": "relative",
             }}},
         )
@@ -730,7 +836,7 @@ class TestRecomputeOperationsB2:
         evidence = checker.check(
             checked, [constraint],
             context={"recompute": {"r1": {
-                "source_ref": source_ref, "operation": "sum", "observed": 10.0, "tolerance_mode": "percent",
+                "source_ref": source_ref, "operation": "sum", "observed": 10.0, "observed_anchor": {"line": 1}, "tolerance_mode": "percent",
             }}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
@@ -742,7 +848,7 @@ class TestRecomputeOperationsB2:
         constraint = Constraint(constraint_id="r1", kind=ConstraintKind.RECOMPUTE, description="x")
         evidence = checker.check(
             checked, [constraint],
-            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 0.0}}},
+            context={"recompute": {"r1": {"source_ref": source_ref, "operation": "sum", "observed": 0.0, "observed_anchor": {"line": 1}}}},
         )
         assert evidence[0].outcome == CheckOutcome.UNKNOWN
         assert evidence[0].unknown_reason == UnknownReason.NOT_REPRESENTABLE
@@ -967,5 +1073,5 @@ def test_check_answers_every_requested_constraint_not_a_subset() -> None:
         Constraint(constraint_id="csp", kind=ConstraintKind.CSP_SMT, description="x"),
         Constraint(constraint_id="symbolic", kind=ConstraintKind.SYMBOLIC, description="x"),
     ]
-    evidence = checker.check(checked, constraints, context={"recompute": {"recompute": {"expected": 1, "observed": 1}}})
+    evidence = checker.check(checked, constraints, context={"recompute": {"recompute": {"expected": 1, "observed": 1, "observed_anchor": {"line": 1}}}})
     assert [e.constraint_id for e in evidence] == ["schema", "recompute", "csp", "symbolic"]
