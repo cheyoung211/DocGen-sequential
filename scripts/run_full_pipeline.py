@@ -30,6 +30,8 @@ from src.agents.text_agent import DEFAULT_ENABLED_VALIDATORS, SYSTEM_PROMPT, Tex
 from src.agents.image_agent import ImageAgent
 from src.agents.latex_assembler import DEFAULT_ENABLED_ASSEMBLER_VALIDATORS, LatexAssembler
 from src.agents.latex_compiler import LatexCompiler
+from src.core.dependency_mapping import build_dependency_mapping_report
+from src.core.math_runtime import MathVerificationRuntime, MathVerificationSummary
 from src.dataset.schemas import BenchmarkItem
 from src.evaluation.compile_log_parser import classify_recovery_action, extract_error_locations
 from src.evaluation.event_logger import AttemptTracker, EventLogger
@@ -167,6 +169,8 @@ def _build_run_result(
     text_agent_enabled_validators: Optional[Dict[str, bool]] = None,
     planner_enabled_validators: Optional[Dict[str, bool]] = None,
     assembler_enabled_validators: Optional[Dict[str, bool]] = None,
+    math_verifier_enabled: bool = False,
+    math_verification_summary: Optional[MathVerificationSummary] = None,
 ) -> RunResult:
     """Assemble the full evaluation-layer RunResult for one request.
 
@@ -204,6 +208,14 @@ def _build_run_result(
             # keeps this flag honest if a future ablation run disables it.
             markdown_emphasis_enabled=bool(
                 (text_agent_enabled_validators or {}).get("markdown_emphasis", True)
+            ),
+            # Fix B (Stage 4 / B4): the run-time trigger, passed in by the
+            # pipeline that actually constructed (or did not construct) the
+            # verifier -- never inferred from a default, so a run with the
+            # verifier off reads False here.
+            math_verifier_enabled=math_verifier_enabled,
+            math_verification_summary=(
+                math_verification_summary.model_dump() if math_verification_summary is not None else None
             ),
             code_commit=_current_code_commit(),
             git_dirty=_git_is_dirty(),
@@ -245,6 +257,8 @@ def _write_run_log(
     text_agent_enabled_validators: Optional[Dict[str, bool]] = None,
     planner_enabled_validators: Optional[Dict[str, bool]] = None,
     assembler_enabled_validators: Optional[Dict[str, bool]] = None,
+    math_verifier_enabled: bool = False,
+    math_verification_summary: Optional[MathVerificationSummary] = None,
 ) -> None:
     """Persist one request's outcome to ``<project_dir>/run_result.json``.
 
@@ -274,6 +288,8 @@ def _write_run_log(
                 text_agent_enabled_validators=text_agent_enabled_validators,
                 planner_enabled_validators=planner_enabled_validators,
                 assembler_enabled_validators=assembler_enabled_validators,
+                math_verifier_enabled=math_verifier_enabled,
+                math_verification_summary=math_verification_summary,
             )
             project_dir.mkdir(parents=True, exist_ok=True)
             (project_dir / "run_result.json").write_text(
@@ -434,7 +450,10 @@ class DocGenPipeline:
                  planner_enabled_validators: Optional[Dict[str, bool]] = None,
                  assembler_enabled_validators: Optional[Dict[str, bool]] = None,
                  max_compile_repair_attempts: int = 2,
-                 seed: Optional[int] = None):
+                 seed: Optional[int] = None,
+                 math_verification_enabled: bool = True,
+                 max_math_repair_rounds: int = 2,
+                 math_time_budget_s: Optional[float] = None):
 
         # 'none' disables image generation entirely for this run: no image
         # model is loaded, and the planner is instructed (and validated) to
@@ -498,6 +517,16 @@ class DocGenPipeline:
         # exists mainly to prevent looping forever against a section that
         # keeps re-failing in a new way each time.
         self.max_compile_repair_attempts = max_compile_repair_attempts
+        # Fix B / B4: the math verifier's TRIGGER. Off = no recompute, no
+        # shared-value check, no math repair -- the text agent still lets a
+        # block declare calculations and still renders their numbers (that
+        # is generation support, not a check), so toggling this varies one
+        # axis. max_math_repair_rounds bounds repair attempts PER BLOCK;
+        # math_time_budget_s is the cooperative per-CheckCall deadline
+        # (math_verifier.MathVerifier), not a preemptive kill.
+        self.math_verification_enabled = math_verification_enabled
+        self.max_math_repair_rounds = max_math_repair_rounds
+        self.math_time_budget_s = math_time_budget_s
 
     def run(
         self,
@@ -522,6 +551,24 @@ class DocGenPipeline:
             "integrator": self.integrator_model,
         }
 
+        # Fix B / B4: the math verifier's runtime and its latest closing
+        # summary, shared with _write_log below (which is defined before the
+        # graph exists). The summary is read at WRITE time, best-effort, so
+        # a failure path (content_generation_error, ...) still records what
+        # the verifier had established so far rather than nothing.
+        math_state: Dict[str, Any] = {"runtime": None, "summary": None}
+
+        def _math_summary_for_log() -> Optional[MathVerificationSummary]:
+            if math_state["summary"] is not None:
+                return math_state["summary"]
+            if math_state["runtime"] is None:
+                return None
+            try:
+                return math_state["runtime"].summary()
+            except Exception as exc:  # noqa: BLE001 -- instrumentation must not block the outcome record
+                print(f"[Pipeline] Warning: could not summarize math verification: {exc}")
+                return None
+
         def _write_log(
             status: str,
             error: Optional[BaseException] = None,
@@ -534,6 +581,8 @@ class DocGenPipeline:
                 text_agent_enabled_validators=dict(self.text_agent.enabled_validators),
                 planner_enabled_validators=dict(self.planner.enabled_validators),
                 assembler_enabled_validators=dict(self.assembler.enabled_validators),
+                math_verifier_enabled=self.math_verification_enabled,
+                math_verification_summary=_math_summary_for_log(),
             )
 
         # 1. Initialize Shared Document Graph via Planner
@@ -581,6 +630,17 @@ class DocGenPipeline:
                     f"generate: {dependency_cycles}"
                 )
 
+            # Fix B / B4: built only after the blueprint exists (the
+            # dependency mapping reads it). Disabled = no object at all, so
+            # every call below is a plain `is not None` check.
+            math_runtime: Optional[MathVerificationRuntime] = None
+            if self.math_verification_enabled:
+                math_runtime = self._build_math_runtime(
+                    request_id, graph, benchmark_item,
+                    event_logger=event_logger, token_usage_records=token_usage_records,
+                )
+                math_state["runtime"] = math_runtime
+
             # 2. Execution Loop: Process nodes until all are DRAFTED
             max_iterations = iterations
             for i in range(max_iterations):
@@ -621,6 +681,15 @@ class DocGenPipeline:
                             event_logger=event_logger, usage_sink=token_usage_records,
                             outer_iteration=i + 1,
                         )
+                        # Fix B / B4, local check: recompute this section's
+                        # declared calculations NOW, before any section that
+                        # depends on it starts drafting, so a dependent is
+                        # never written against a number the verifier
+                        # already knows is wrong. Only a section that
+                        # actually reached DRAFTED has anything to verify.
+                        if math_runtime is not None and graph.nodes[node.id].status == NodeStatus.DRAFTED:
+                            self._guarded_math(math_runtime, f"verify {node.id}",
+                                               lambda n=node.id: math_runtime.verify_and_repair_section(n))
                         processed_count += 1
                     elif node.type == NodeType.FIGURE:
                         self.image_agent.process_figure_node(
@@ -674,6 +743,18 @@ class DocGenPipeline:
             _write_log("content_generation_error", error=exc)
             raise
 
+        # Fix B / B4, final consistency check: every section is drafted, so
+        # shared values can be compared across them, and anything whose
+        # latest version has no live verdict is verified now -- BEFORE
+        # assembly, so a repair it makes is what gets assembled. Repairs
+        # are only possible here; once the document is assembled/compiled
+        # any later change would desync the PDF from the verified content.
+        if math_runtime is not None:
+            math_state["summary"] = self._guarded_math(
+                math_runtime, "finalize", lambda: math_runtime.finalize(), default=None
+            )
+            self._write_math_report(math_runtime, project_dir, math_state["summary"])
+
         # 3. Integration & Self-Correcting Compilation
         print("[Pipeline] Phase 3: Integrating Assets and Compiling...")
         try:
@@ -694,7 +775,19 @@ class DocGenPipeline:
         if not success:
             success = self._repair_and_recompile(
                 request_id, graph, event_logger=event_logger, token_usage_records=token_usage_records,
+                math_runtime=math_runtime,
             )
+            if math_runtime is not None:
+                # Compile repair rewrote content after the closing check
+                # above. Re-verify the LATEST versions and report -- but do
+                # not repair: the document is already assembled, and a
+                # change now would desync the PDF from what was verified.
+                # Anything found failing here stays in the unresolved list.
+                math_state["summary"] = self._guarded_math(
+                    math_runtime, "finalize after compile repair",
+                    lambda: math_runtime.finalize(repair=False), default=math_state["summary"],
+                )
+                self._write_math_report(math_runtime, project_dir, math_state["summary"])
 
         if success:
             print(f">>> Success! Final PDF located in: {project_dir}")
@@ -703,6 +796,76 @@ class DocGenPipeline:
             print(">>> Pipeline finished with compilation warnings/errors.")
             _write_log("compile_error", compile_log_path=project_dir / "compile.log")
 
+    def _build_math_runtime(
+        self,
+        request_id: str,
+        graph: DocumentGraph,
+        benchmark_item: Optional[BenchmarkItem],
+        *,
+        event_logger: EventLogger,
+        token_usage_records: List[dict],
+    ) -> Optional[MathVerificationRuntime]:
+        """Fix B / B4. ``None`` (verification skipped, said so on stdout) if
+        the runtime cannot even be constructed -- instrumentation must not
+        be able to stop generation, but the skip is never silent and the
+        run log records ``math_verifier_enabled`` truthfully as requested
+        with no summary."""
+        try:
+            report = build_dependency_mapping_report(benchmark_item, graph) if benchmark_item is not None else None
+
+            def redraft_dependents(changed_section: str):
+                redrafted: List[str] = []
+
+                def _redraft(node_id: str) -> None:
+                    self.text_agent.process_node(
+                        node_id, graph, request_id, output_dir=str(self.output_base),
+                        event_logger=event_logger, usage_sink=token_usage_records,
+                    )
+                    if node_id not in redrafted:
+                        redrafted.append(node_id)
+
+                settled = _redraft_stale_dependents_until_settled(
+                    graph, _redraft,
+                    log=lambda message: print(f"[Pipeline] Math repair to '{changed_section}': {message}"),
+                )
+                return settled, redrafted
+
+            return MathVerificationRuntime(
+                graph=graph, text_agent=self.text_agent, request_id=request_id,
+                output_dir=str(self.output_base), dependency_report=report,
+                event_logger=event_logger, usage_sink=token_usage_records,
+                redraft_dependents=redraft_dependents,
+                max_repair_rounds=self.max_math_repair_rounds,
+                time_budget_s=self.math_time_budget_s,
+                log=lambda message: print(f"[Pipeline] {message}"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[Pipeline] WARNING: math verification could not be set up and is SKIPPED for this run: {exc}")
+            return None
+
+    @staticmethod
+    def _guarded_math(runtime: MathVerificationRuntime, label: str, action, default: Any = None) -> Any:
+        """Run one math-verification step; a bug in this instrumentation
+        must never abort generation. The failure is not swallowed
+        silently: it is printed and recorded on the runtime as an
+        unresolved item (``check_not_executed``), so the summary can never
+        read as verified over a step that did not run."""
+        try:
+            return action()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[Pipeline] WARNING: math verification step '{label}' failed: {type(exc).__name__}: {exc}")
+            runtime.record_internal_error(label, exc)
+            return default
+
+    @staticmethod
+    def _write_math_report(
+        runtime: MathVerificationRuntime, project_dir: Path, summary: Optional[MathVerificationSummary]
+    ) -> None:
+        try:
+            runtime.write_report(project_dir, summary if summary is not None else runtime.summary())
+        except Exception as exc:  # noqa: BLE001
+            print(f"[Pipeline] WARNING: could not write math_verification.json: {exc}")
+
     def _repair_and_recompile(
         self,
         request_id: str,
@@ -710,6 +873,7 @@ class DocGenPipeline:
         *,
         event_logger: EventLogger,
         token_usage_records: List[dict],
+        math_runtime: Optional[MathVerificationRuntime] = None,
     ) -> bool:
         """React to a failed compile_pdf() by regenerating exactly the block
         (or, failing that, the whole section) the compiler pointed at, then
@@ -799,6 +963,16 @@ class DocGenPipeline:
                 # ERROR and logged its own failure -- nothing new to compile.
                 break
 
+            # Fix B / B4, re-check after repair: the regenerated block/section
+            # is new content, so its declared calculations are verified (and
+            # repaired, bounded) BEFORE the stale-dependent sweep and the
+            # recompile below -- the latest version, not the pre-repair one.
+            if math_runtime is not None:
+                self._guarded_math(
+                    math_runtime, f"verify {location.section_id} after compile repair",
+                    lambda sid=location.section_id: math_runtime.verify_and_repair_section(sid),
+                )
+
             # Fix C (C2): this compile-repair regeneration just gave
             # location.section_id a new attempt_count/last_updated -- any
             # already-drafted section whose own must_reuse/must_be_
@@ -817,6 +991,11 @@ class DocGenPipeline:
                     node_id, graph, request_id, output_dir=str(self.output_base),
                     event_logger=event_logger, usage_sink=token_usage_records,
                 )
+                if math_runtime is not None and graph.nodes[node_id].status == NodeStatus.DRAFTED:
+                    self._guarded_math(
+                        math_runtime, f"verify redrafted {node_id}",
+                        lambda sid=node_id: math_runtime.verify_and_repair_section(sid),
+                    )
 
             def _log(message: str) -> None:
                 print(f"[Pipeline] Compile repair to '{location.section_id}': {message}")
@@ -889,6 +1068,24 @@ def main():
         "--max-compile-repair-attempts", type=int, default=2,
         help="Max compile-failure repair rounds (regenerate the flagged block/section, "
              "re-assemble, recompile) before giving up (default 2).",
+    )
+    parser.add_argument(
+        "--disable-math-verifier", action="store_true",
+        help="Turn off the math verifier's TRIGGER for this run (Fix B, ablation): no recompute, "
+             "no shared-value check, no math repair. Blocks can still declare calculations and the "
+             "pipeline still renders their numbers -- only the checks are skipped, so this varies "
+             "one axis. Use --disable-text-validator math_claim to also skip the declaration "
+             "consistency check inside TextAgent.",
+    )
+    parser.add_argument(
+        "--max-math-repair-rounds", type=int, default=2,
+        help="Max math-repair attempts PER BLOCK (default 2). A claim still failing afterwards is "
+             "reported unresolved in run_result.json / math_verification.json, never counted as verified.",
+    )
+    parser.add_argument(
+        "--math-time-budget-s", type=float, default=None,
+        help="Cooperative time budget per math CheckCall in seconds, checked between constraints "
+             "(a constraint not reached is UNKNOWN/solver_timeout). Not a preemptive kill.",
     )
     parser.add_argument(
         "--seed", type=int, default=None,
@@ -985,6 +1182,9 @@ def main():
         assembler_enabled_validators=assembler_enabled_validators,
         max_compile_repair_attempts=args.max_compile_repair_attempts,
         seed=args.seed,
+        math_verification_enabled=not args.disable_math_verifier,
+        max_math_repair_rounds=args.max_math_repair_rounds,
+        math_time_budget_s=args.math_time_budget_s,
     )
 
     if args.dataset:

@@ -77,6 +77,12 @@ class MathClaim(BaseModel):
     raw_text: str = ""
     matched_at_line: Optional[int] = None
     operation: Optional[str] = None
+    #: The claim's own declared operands, when it carries them (B4's
+    #: declared calculations). A claim with operands HAS a computable
+    #: input even though ``source_ref`` is ``None`` (there is no separate
+    #: source artifact) -- it must not be counted as an externally-asserted
+    #: fact; see ``MathClaimCoverageReport.externally_sourced_count``.
+    operands: Optional[List[float]] = None
     symbol: Optional[str] = None
     observed_value: Optional[float] = None
     expected_value: Optional[float] = None
@@ -133,7 +139,7 @@ class MathClaimCoverageReport(BaseModel):
         the same "no source exists at all" fact this count is for."""
         return sum(
             1 for c in self.claims
-            if c.kind == MathClaimKind.CALCULATION and c.source_ref is None
+            if c.kind == MathClaimKind.CALCULATION and c.source_ref is None and not c.operands
         )
 
 

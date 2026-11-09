@@ -40,7 +40,7 @@ unchanged.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from src.core.artifact_graph import ArtifactGraphStore
 from src.core.dependency_mapping import CrossSectionObligation, DependencyMappingReport, MappingStatus
@@ -74,10 +74,22 @@ class DependencyConstraintProvider:
         report: DependencyMappingReport,
         store: ArtifactGraphStore,
         relevant_symbols_by_dependency: Optional[Dict[str, List[str]]] = None,
+        extra_context_resolver: Optional[Callable[[CrossSectionObligation], Dict[str, Any]]] = None,
     ) -> None:
+        """``extra_context_resolver`` (B4) derives, per obligation and at
+        ``context_for`` time (so it always reads the LIVE stored content,
+        never a snapshot taken at construction), the shared-value inputs
+        ``shared_value_registry`` demands explicitly --
+        ``relevant_symbols`` and the declared scope/unit/assumptions. An
+        explicit, non-empty ``relevant_symbols_by_dependency`` entry for a
+        dependency wins over the resolver (a caller-declared allowlist is
+        more explicit than one derived from block declarations); with
+        neither, the key stays ``[]`` and the checker answers UNKNOWN
+        exactly as before."""
         self._report = report
         self._store = store
         self._relevant_symbols_by_dependency = relevant_symbols_by_dependency or {}
+        self._extra_context_resolver = extra_context_resolver
 
     def _obligations_for(self, artifact_id: str) -> List[CrossSectionObligation]:
         return [
@@ -126,7 +138,7 @@ class DependencyConstraintProvider:
         can never drift out of sync with each other."""
         dependency_context: Dict[str, Any] = {}
         for obligation in self._obligations_for(artifact.artifact_id):
-            dependency_context[self._constraint_id(obligation)] = {
+            entry: Dict[str, Any] = {
                 "relation": obligation.relation.value,
                 "allowed_labels": list(obligation.allowed_labels),
                 "order_hint": list(obligation.order_hint) if obligation.order_hint is not None else None,
@@ -134,6 +146,9 @@ class DependencyConstraintProvider:
                     self._relevant_symbols_by_dependency.get(obligation.dependency_id, [])
                 ),
             }
+            if not entry["relevant_symbols"] and self._extra_context_resolver is not None:
+                entry.update(self._extra_context_resolver(obligation))
+            dependency_context[self._constraint_id(obligation)] = entry
         return {"dependency": dependency_context}
 
 

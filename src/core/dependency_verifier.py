@@ -51,7 +51,11 @@ from pydantic import BaseModel, Field
 from src.agents.latex_assembler import REFERENCE_COMMAND
 from src.core.dependency_mapping import CrossSectionObligation, DependencyMappingReport, MappingStatus
 from src.core.schemas import CheckOutcome, UnknownReason
-from src.core.shared_value_registry import SharedValueCheckConfig, check_shared_value_consistency
+from src.core.shared_value_registry import (
+    SharedValueCheckConfig,
+    SharedValueConsistencyRecord,
+    check_shared_value_consistency,
+)
 from src.dataset.schemas import DependencyRelation
 
 
@@ -90,6 +94,12 @@ class DependencyVerificationRecord(BaseModel):
     unknown_reason: Optional[UnknownReason] = None
     cited_labels_found: List[str] = Field(default_factory=list)
     matched_at_line: Optional[int] = None
+    #: The full B3 record for a must_reuse/must_be_consistent_with
+    #: obligation (``None`` for every other relation). Carried through so a
+    #: caller that needs to LOCATE the offending text (a repair router
+    #: choosing which block to patch) reads the structured lines the
+    #: registry already computed instead of re-parsing ``detail`` prose.
+    shared_value_record: Optional[SharedValueConsistencyRecord] = None
 
     def model_post_init(self, __context: object) -> None:
         if self.outcome == CheckOutcome.UNKNOWN and self.unknown_reason is None:
@@ -237,6 +247,7 @@ def _verify_shared_value_relation(
         outcome=record.outcome,
         unknown_reason=record.unknown_reason,
         detail=record.detail,
+        shared_value_record=record,
     )
 
 

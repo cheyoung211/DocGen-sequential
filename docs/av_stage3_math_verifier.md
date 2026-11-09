@@ -32,7 +32,7 @@ Consequences, which the code now follows:
    artifact AND `observed` tied to a place in the checked document
    (`observed_anchor`); metadata agreeing with metadata, or with the source
    while the document says something else, is UNKNOWN (§5.11).
-3. **Generation-side structuring is B4, not done here.** Having the generation
+3. **Generation-side structuring is B4, not done here.** (Done in B4 -- see `docs/av_stage4_math_wiring.md` §1.) Having the generation
    step emit (operation, source ref, observed) and *render the document's number
    from that structure* is what makes the anchor exact by construction; this
    stage only enforces the checker-side half of that contract.

@@ -30,6 +30,12 @@ from src.common.schemas import (
     ToolResponse,
 )
 from src.common.state import DocumentGraph, LayoutBlock, LayoutBlockKind, NodeStatus, SectionLayout
+from src.core.math_declarations import (
+    persist_math_declaration_pass,
+    render_declared_calculations,
+    unrendered_placeholders,
+    verify_declared_anchors,
+)
 from src.dataset.schemas import DependencyRelation
 from src.evaluation.event_logger import AttemptTracker, EventLogger
 from src.evaluation.metrics.contract_satisfaction import _keywords
@@ -105,6 +111,13 @@ DEFAULT_ENABLED_VALIDATORS: Dict[str, bool] = {
     "table_shape": True,
     "equation_shape": True,
     "markdown_emphasis": True,
+    # Revision "Additional verifiers" Fix B / B4: gates the pure
+    # declaration/anchor consistency check in _validate_one_block. The
+    # render step itself (substituting [[calc:...]] placeholders) is a
+    # transform, not a check -- it always runs when a block declares
+    # anything, because content with an unresolved placeholder can never be
+    # saved; see _validate_blocks_against_layout.
+    "math_claim": True,
 }
 
 # A raw Unicode Greek letter or math symbol renders correctly by pure luck
@@ -321,6 +334,32 @@ REMEDIATION_HINTS: Dict[str, str] = {
         "that part in plain prose plus \\textbf{...} instead of using '**'/'__' "
         "at all."
     ),
+    "math_claim": (
+        "Fix the block's `math_claims` declaration or its placeholders, never by typing "
+        "numbers into `content` yourself: every claim needs a supported operation with "
+        "the right number of operands, and `content` must contain [[calc:<claim_id>]] "
+        "for the result and [[calc:<claim_id>#<i>]] for EVERY operand (i from 0). A "
+        "result placeholder must be followed by a space, punctuation, or a closing `$` "
+        "-- write a percentage as '[[calc:p]] percent', not '[[calc:p]]\\%'."
+    ),
+    "math_recompute": (
+        "The verifier recomputed one of this block's declared calculations and it does "
+        "not match the declared result. Correct the claim in `math_claims` (the "
+        "`result`, or the `operation`/`operands` if THEY were wrong) so the result is "
+        "what the operation really gives for those operands, and keep every number in "
+        "`content` as a [[calc:...]] placeholder -- do not retype numbers."
+    ),
+    "math_inconsistent_value": (
+        "A value this block states disagrees with the section that defines it. Use the "
+        "defining section's value exactly as given in the error message (do not change "
+        "the definition), keep the `shared_values` declarations, and restate the value "
+        "as a literal like $n = 10$."
+    ),
+    "math_source_contradiction": (
+        "This section states two different values for the same shared symbol. Keep ONE "
+        "value consistently throughout the block(s) that define it, as the error message "
+        "lists, and keep the `shared_values` declaration."
+    ),
     "figure_asset_mismatch": (
         "This figure_reference block's \"asset_id\" must be exactly the "
         "asset_id given for this block_id in the request -- do not invent or "
@@ -411,6 +450,38 @@ For Markdown pipe tables:
 - Do not use raw `|` inside cells; use `\mid` in mathematical conditional or
   set notation, or `\|` when a literal pipe is necessary.
 
+<Calculations>
+- When a block STATES A COMPUTED NUMBER (a sum, mean, product, difference,
+  ratio, percentage, percentage change, or power), declare it in that
+  block's `math_claims` and do NOT type the numbers yourself: write
+  placeholders and the system fills the numbers in from your declaration,
+  so the page can never show a different number than the one declared.
+- A claim is {"claim_id": "<lowercase letters/digits/_>", "operation":
+  "sum" | "mean" | "product" | "difference" | "ratio" | "percentage" |
+  "percentage_change" | "power", "operands": [numbers], "result": number,
+  "decimals": optional number of digits to display}. `ratio` is a/b,
+  `percentage` is a/b*100, `percentage_change` is (new-old)/old*100 with
+  operands [old, new], `power` has operands [base, exponent], `difference`
+  is the first operand minus all the others.
+- In `content`, write [[calc:<claim_id>]] where the result belongs and
+  [[calc:<claim_id>#<i>]] for operand i (counting from 0). The result and
+  EVERY operand must each appear in the text at least once.
+  Example: math_claims [{"claim_id": "tot", "operation": "sum", "operands":
+  [12, 15, 8], "result": 35}] and content "The parts $[[calc:tot#0]] +
+  [[calc:tot#1]] + [[calc:tot#2]]$ add up to $[[calc:tot]]$."
+- The number after a result placeholder must end at a space, punctuation, or
+  a closing `$`. Never put `\%`, `^`, `_`, `/`, a letter, or a digit directly
+  after [[calc:...]] for a RESULT: write a percentage as "[[calc:p]] percent".
+- Numbers you do not compute (given data, definitions) are written normally.
+  Do not declare a claim for them.
+
+<Shared values>
+- If a block states a symbol's literal value (for example `$n = 10$`) that
+  another section must keep unchanged, list it in `shared_values` with role
+  "define". If a block restates a value that another section defined, list
+  it with role "use". Add "unit" when it has one. Never list a symbol that is
+  local to a worked example.
+
 <Tools>
 Request `pandas_csv_to_latex_table` only when the requested block requires
 data from a CSV. Use the exact tool schema and provide a short `purpose`;
@@ -425,7 +496,13 @@ do not call or request unlisted tools.
       "title": "optional plain-text title",
       "content": "content for this block",
       "asset_id": "required only for figure_reference",
-      "caption": "optional; table only"
+      "caption": "optional; table only",
+      "math_claims": [
+        {"claim_id": "tot", "operation": "sum", "operands": [12, 15, 8], "result": 35, "decimals": null}
+      ],
+      "shared_values": [
+        {"symbol": "n", "role": "define | use", "scope": "global", "unit": null}
+      ]
     }
   ],
   "tool_requests": [
@@ -436,6 +513,8 @@ do not call or request unlisted tools.
     }
   ]
 }
+`math_claims` and `shared_values` are optional; omit them (or use []) when a
+block declares nothing.
 """
 # SYSTEM_PROMPT = r"""
 # You are a senior technical writer for a blueprint-driven LaTeX document system.
@@ -697,6 +776,7 @@ class TextAgent:
         event_logger: Optional[EventLogger] = None,
         usage_sink: Optional[list] = None,
         outer_iteration: Optional[int] = None,
+        error_code: str = "compile_error",
     ) -> Optional[TextAgentOutput]:
         """Regenerate exactly one block of an already-drafted section.
 
@@ -747,7 +827,11 @@ class TextAgent:
         )
 
         accepted = {bid: block for bid, block in existing.items() if bid != block_id}
-        block_errors = {block_id: SemanticBlockError("compile_error", block_id, error_message)}
+        # ``error_code`` selects the REMEDIATION_HINTS entry shown next to
+        # the message -- the compile-repair loop keeps the default; the math
+        # verifier (Fix B / B4) passes its own so the model is told what to
+        # do about a recompute mismatch, not about a compiler diagnostic.
+        block_errors = {block_id: SemanticBlockError(error_code, block_id, error_message)}
         return self._run_generation_loop(
             node,
             graph,
@@ -1349,9 +1433,64 @@ rather than guessing its content):
                     latency_s=latency_s,
                 )
 
+        # Fix B / B4: render each block's declared calculations
+        # ([[calc:...]] placeholders -> numbers + recorded anchors). A
+        # transform like the markdown pass above, so it likewise runs from
+        # here and not from _validate_one_block, and likewise leaves a
+        # provenance record for every block it looked at. Unlike an
+        # emphasis span it cannot be left ambiguous: a block with an
+        # unresolved placeholder can never be saved, so a render failure is
+        # a block error whatever the math_claim gate says (the gate only
+        # controls the pure consistency check in _validate_one_block).
+        render_errors: Dict[str, SemanticBlockError] = {}
+        for content_block, layout_block in zip(blocks, layout_blocks):
+            if not content_block.math_claims and not unrendered_placeholders(content_block.content):
+                continue
+            original = content_block.content
+            start = time.perf_counter()
+            result = render_declared_calculations(original, content_block.math_claims)
+            latency_s = time.perf_counter() - start
+            persist_math_declaration_pass(
+                sections_dir,
+                node_id,
+                phase="generation",
+                block_id=content_block.block_id,
+                original_content=original,
+                result=result,
+                latency_s=latency_s,
+            )
+            if result.rendered:
+                content_block.content = result.content
+                content_block.math_claims = result.claims
+            else:
+                # ONE error per block, all reasons joined: the retry prompt
+                # keeps a single error per block id (the last one wins in
+                # ``_run_generation_loop``'s ``block_errors`` dict), so
+                # several separate errors would show the model only the
+                # last reason and hide the rest.
+                render_errors[layout_block.id] = SemanticBlockError(
+                    "math_claim",
+                    layout_block.id,
+                    f"Block '{layout_block.id}' math_claims could not be rendered: "
+                    + "; ".join(
+                        (f"claim '{error.claim_id}': " if error.claim_id else "") + error.message
+                        for error in result.errors
+                    ),
+                )
+
         errors: List[SemanticBlockError] = []
         for content_block, layout_block in zip(blocks, layout_blocks):
-            errors.extend(self._validate_one_block(content_block, layout_block))
+            block_errors = self._validate_one_block(content_block, layout_block)
+            render_error = render_errors.get(layout_block.id)
+            if render_error is not None:
+                # The unrendered block trivially fails the pure anchor
+                # check too (its placeholders are still there); that second
+                # message is strictly less informative than the render
+                # error that explains WHY, and as the later error it would
+                # replace it in the retry prompt. Drop it, and put the
+                # render error last so it is the one the model sees.
+                block_errors = [e for e in block_errors if e.code != "math_claim"] + [render_error]
+            errors.extend(block_errors)
         if errors:
             raise SemanticBlockErrors(blocks, errors)
         return blocks
@@ -1436,6 +1575,41 @@ rather than guessing its content):
                         block_id,
                         f"Block '{block_id}' still contains Markdown emphasis syntax that must "
                         "not reach this check unconverted: " + "; ".join(descriptions),
+                    )
+                )
+
+        # Fix B / B4, pure (read-only) consistency check of what the render
+        # step recorded: every anchor still points at exactly the number the
+        # declaration renders there, each result is still a standalone
+        # numeric literal, and no placeholder is left. Pure on purpose, like
+        # the markdown check above, so a Validator wrapping this method can
+        # re-check a STORED block (e.g. after a manual edit shifted an
+        # anchor) without mutating it. A block that declares nothing and
+        # contains no placeholder passes trivially -- "nothing declared" is
+        # reported by the coverage layer, never read as "verified".
+        if self.enabled_validators.get("math_claim", True) and (
+            content_block.math_claims
+            or unrendered_placeholders(content_block.content)
+            or unrendered_placeholders(content_block.title or "")
+            or unrendered_placeholders(content_block.caption or "")
+        ):
+            problems = verify_declared_anchors(content_block.content, content_block.math_claims)
+            # Placeholders are substituted in ``content`` only. In a title or
+            # caption (plain text, never rendered through the declaration)
+            # one would reach the PDF verbatim.
+            for field_name, field_value in (("title", content_block.title), ("caption", content_block.caption)):
+                if field_value and unrendered_placeholders(field_value):
+                    problems.append(
+                        f"{field_name} contains a [[calc:...]] placeholder; placeholders are only rendered in "
+                        "`content`, so write the number out of the title/caption or move the sentence into `content`"
+                    )
+            if problems:
+                errors.append(
+                    SemanticBlockError(
+                        "math_claim",
+                        block_id,
+                        f"Block '{block_id}' math_claims are inconsistent with its text: "
+                        + "; ".join(problems),
                     )
                 )
 

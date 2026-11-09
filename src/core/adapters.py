@@ -307,6 +307,7 @@ _GATE_KEY_BY_CODE: Dict[str, str] = {
     "figure_asset_mismatch": "figure_content",
     "figure_forbidden_content": "figure_content",
     "markdown_emphasis": "markdown_emphasis",
+    "math_claim": "math_claim",
 }
 
 # Gated error code -> the LayoutBlockKinds _validate_one_block actually

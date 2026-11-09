@@ -562,6 +562,14 @@ class SharedValueConsistencyRecord(BaseModel):
     mismatches: List[str] = Field(default_factory=list)
     source_definitions: List[SharedValueDefinition] = Field(default_factory=list)
     target_usages: List[SharedValueUsage] = Field(default_factory=list)
+    #: Symbols whose SOURCE section states two different values for them
+    #: (structured -- a repair router must not have to match the
+    #: ``unresolved_detail_by_id`` prose), and every conflicting occurrence
+    #: with its line, so the contradiction can be located and the right
+    #: upstream block repaired. These symbols are also in
+    #: ``unresolved_semantic_ids`` (never compared, never a FAIL).
+    ambiguous_source_semantic_ids: List[str] = Field(default_factory=list)
+    ambiguous_source_occurrences: List[SharedValueDefinition] = Field(default_factory=list)
 
     def model_post_init(self, __context: object) -> None:
         if self.outcome == CheckOutcome.UNKNOWN and self.unknown_reason is None:
@@ -658,6 +666,8 @@ def check_shared_value_consistency(
     unresolved_reasons: List[UnknownReason] = []
     source_definitions: List[SharedValueDefinition] = []
     target_usages: List[SharedValueUsage] = []
+    ambiguous_ids: List[str] = []
+    ambiguous_occurrences: List[SharedValueDefinition] = []
 
     def _mark_unresolved(semantic_id: str, reason: UnknownReason, detail: str) -> None:
         unresolved_ids.append(semantic_id)
@@ -693,6 +703,20 @@ def check_shared_value_consistency(
             # 추측해 덮어쓰지 않는다" cuts against guessing in either
             # direction).
             values_detail = ", ".join(str(v) for v in sorted(distinct_source_values))
+            ambiguous_ids.append(semantic_id)
+            for _, hit in source_hits:
+                ambiguous_occurrences.append(
+                    SharedValueDefinition(
+                        semantic_id=semantic_id,
+                        source_section_id=source_section_id,
+                        scope=config.source_scope,
+                        unit=config.source_unit,
+                        assumptions=list(config.source_assumptions or []),
+                        value=hit.value,
+                        raw_text=hit.raw_text,
+                        matched_at_line=hit.line,
+                    )
+                )
             _mark_unresolved(
                 semantic_id, UnknownReason.NOT_REPRESENTABLE,
                 f"{semantic_id}: source section {source_section_id!r} itself states inconsistent "
@@ -765,6 +789,8 @@ def check_shared_value_consistency(
             mismatches=mismatches,
             source_definitions=source_definitions,
             target_usages=target_usages,
+            ambiguous_source_semantic_ids=ambiguous_ids,
+            ambiguous_source_occurrences=ambiguous_occurrences,
         )
 
     if unresolved_details or context_outcome == CheckOutcome.UNKNOWN:
@@ -794,6 +820,8 @@ def check_shared_value_consistency(
             context_detail=context_detail,
             source_definitions=source_definitions,
             target_usages=target_usages,
+            ambiguous_source_semantic_ids=ambiguous_ids,
+            ambiguous_source_occurrences=ambiguous_occurrences,
         )
 
     if not checked_ids:

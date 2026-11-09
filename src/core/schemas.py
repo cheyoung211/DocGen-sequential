@@ -203,6 +203,34 @@ class Constraint(BaseModel):
     applies_to: List[ArtifactRef] = Field(default_factory=list)
 
 
+class EvidenceFinding(BaseModel):
+    """One located fact behind a verdict -- WHERE the checked text states
+    the thing the verdict is about -- so a repair router can pick the block
+    to patch from structure instead of re-parsing ``Evidence.detail``
+    prose. ``role`` is one of:
+
+    - ``"claim_result"``: the number a declared calculation's result was
+      rendered as (``line`` is the line within ``block_id``'s own text,
+      the string its ``MathAnchor`` was computed against);
+    - ``"target_usage"`` / ``"source_definition"``: a ``symbol = number``
+      restatement / definition found by the shared-value registry
+      (``line`` is within ``section_text()`` of ``artifact_id``, the
+      anchored draft, so ``document_text.locate_block_for_line`` maps it to
+      a block);
+    - ``"source_ambiguity"``: one of several conflicting definitions of the
+      same symbol inside the SOURCE section itself (a contradiction in the
+      source, not a target mismatch).
+
+    Purely descriptive: nothing here changes an outcome."""
+
+    role: str
+    artifact_id: str
+    line: Optional[int] = None
+    block_id: Optional[str] = None
+    semantic_id: Optional[str] = None
+    value: Optional[float] = None
+
+
 class Evidence(BaseModel):
     """One constraint check's structured result: "pass/fail만이 아니라
     constraint ID, evidence, 관련 artifact 버전, 판정 불가 사유" (revision
@@ -263,6 +291,18 @@ class Evidence(BaseModel):
     unknown_reason: Optional[UnknownReason] = None
     input_versions: List[ArtifactRef] = Field(default_factory=list)
     missing_inputs: List[ArtifactRef] = Field(default_factory=list)
+    #: Wall-clock seconds this one constraint's check took, when the
+    #: ``Validator`` measured it (``math_verifier.MathVerifier`` does);
+    #: ``None`` = not measured, never ``0.0`` as a stand-in. This is a
+    #: *breakdown inside* the enclosing ``CheckCall``'s single
+    #: ``tool_executor:check`` ``CostRecord`` (``ToolExecutor`` already
+    #: charges the whole call once) -- it is not a second cost to charge, so
+    #: nothing sums it into the budget; summing it with that record would
+    #: double count.
+    latency_s: Optional[float] = None
+    #: Located facts behind this verdict (see ``EvidenceFinding``); empty
+    #: for every check that does not produce any.
+    findings: List[EvidenceFinding] = Field(default_factory=list)
 
     def model_post_init(self, __context: object) -> None:
         if self.outcome == CheckOutcome.UNKNOWN and self.unknown_reason is None:

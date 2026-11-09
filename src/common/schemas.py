@@ -251,6 +251,63 @@ class SemanticBlockType(str, Enum):
     NOTATION_TABLE = "notation_table"
 
 
+class MathAnchor(BaseModel):
+    """Where a rendered number sits in the owning block's ``content`` --
+    1-indexed ``line`` and absolute character ``offset``, exactly the pair
+    ``constraint_checks.BasicConstraintChecker``'s ``observed_anchor`` gate
+    consumes. Only ever written by ``math_declarations.render_declared_
+    calculations`` (the pipeline renders the number FROM the declaration,
+    so the position is known by construction) -- never trusted from model
+    output."""
+
+    line: int
+    offset: int
+
+
+class DeclaredCalculation(BaseModel):
+    """One calculation a block declares so the pipeline can recompute it
+    (Revision "Additional verifiers", B4's generation-side structuring).
+
+    The model supplies ``operation``/``operands``/``result``; it writes
+    ``[[calc:<claim_id>]]`` (the result) and ``[[calc:<claim_id>#<i>]]``
+    (operand ``i``) in the block's ``content`` instead of typing the
+    numbers itself, and the pipeline substitutes the numbers from this
+    structure. The document therefore cannot state a number that differs
+    from the declared claim, and the checker's ``observed`` has an exact
+    location. Deliberately NOT model-controllable: tolerance and
+    tolerance mode (a model that could set its own tolerance could pass
+    any wrong result) -- those are fixed by the verifier's own policy.
+
+    ``result_anchors``/``operand_anchors`` are filled by the renderer;
+    anything the model puts there is overwritten.
+    """
+
+    claim_id: str = Field(..., pattern=r"^[a-z][a-z0-9_]{0,40}$")
+    operation: str
+    operands: List[float]
+    result: float
+    decimals: Optional[int] = Field(None, ge=0, le=12)
+    unit: Optional[str] = None
+    assumptions: List[str] = Field(default_factory=list)
+    result_anchors: List[MathAnchor] = Field(default_factory=list)
+    operand_anchors: List[List[MathAnchor]] = Field(default_factory=list)
+
+
+class DeclaredSharedValue(BaseModel):
+    """A symbol whose literal value a block either defines (``role=
+    "define"``, e.g. the text states ``n = 10``) or relies on from another
+    section (``role="use"``). The pair is what lets the shared-value
+    registry (``shared_value_registry``) be told -- explicitly, never
+    guessed -- which symbols two sections actually share; an unrelated
+    worked example reusing the letter ``n`` simply does not declare it."""
+
+    symbol: str = Field(..., min_length=1, max_length=40)
+    role: str = Field(..., pattern=r"^(define|use)$")
+    scope: str = "global"
+    unit: Optional[str] = None
+    assumptions: Optional[List[str]] = None
+
+
 class ContentBlock(BaseModel):
     """One semantic content unit matched to a planned layout block."""
     block_id: Optional[str] = Field(None, description="DocumentBlueprint LayoutBlock ID")
@@ -261,6 +318,13 @@ class ContentBlock(BaseModel):
     caption: Optional[str] = None
     assets: List[str] = Field(default_factory=list, description="Related LaTeX asset IDs")
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    # Revision "Additional verifiers", Fix B / B4: structured claims the
+    # verifier consumes. Both default to empty, so a block that declares
+    # nothing (and every block persisted before this field existed) is
+    # unchanged -- an empty list means "nothing was declared", which the
+    # coverage report states as such; it is never read as "verified".
+    math_claims: List[DeclaredCalculation] = Field(default_factory=list)
+    shared_values: List[DeclaredSharedValue] = Field(default_factory=list)
 
     class Config:
         # Accept both the legacy `text` field and the explicit `content` field.

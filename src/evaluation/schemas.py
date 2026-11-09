@@ -10,7 +10,7 @@ them (``metrics/*.py``).
 from __future__ import annotations
 
 from enum import Enum
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -285,8 +285,18 @@ class AdditionalVerifierRunMetadata(BaseModel):
     """
 
     markdown_emphasis_enabled: bool = False
+    #: True when the math verifier (Fix B, Stage 4 / B4) actually ran in this
+    #: run -- ``DocGenPipeline(math_verification_enabled=...)``. It is the
+    #: *trigger* only: the prompt/declaration-rendering that lets a block
+    #: declare calculations is part of the text agent and is on whether or
+    #: not this is (so a trigger-off run varies one axis, see the P4 table).
     math_verifier_enabled: bool = False
     dependency_verifier_enabled: bool = False
+    #: ``MathVerificationSummary.model_dump()`` for this run (None when the
+    #: verifier was off or never reached). A plain dict because
+    #: ``src.evaluation`` must not import ``src.core`` (core imports this
+    #: module).
+    math_verification_summary: Optional[Dict[str, Any]] = None
     plan_doc_version: str = "2026-10-28"
     code_commit: Optional[str] = None
     git_dirty: Optional[bool] = None

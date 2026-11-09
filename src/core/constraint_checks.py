@@ -53,7 +53,18 @@ Covers two of ``ConstraintKind``'s four families this stage:
      genuinely recomputed from a versioned artifact here, not merely
      handed in.
 
-  **Both modes need the observed value anchored in the document
+  3. **Recompute from the claim's own declared operands** (B4): caller
+     supplies ``{"operation": ..., "operands": [...], "observed": ...,
+     "observed_anchor": ..., "anchor_block_id": ...}`` with no
+     ``source_ref``. This checker applies the operation itself, via the same
+     ``_expected_from_numbers`` the stored-source mode uses. It establishes
+     that the stated result follows from the stated operands -- not that
+     the operands are right -- so it is NOT the independent-source mode and
+     says so in its evidence detail. ``anchor_block_id`` names the block
+     whose text (inside a producer's JSON envelope, see ``document_text``)
+     the anchor was computed against.
+
+  **All modes need the observed value anchored in the document
   (Stage 3 scope fixing, 2026-11-09).** A PASS/FAIL is a claim about the
   checked artifact, so ``observed`` -- which arrives as caller metadata --
   must be tied to the document: ``values["observed_anchor"] = {"line": N
@@ -108,12 +119,11 @@ from __future__ import annotations
 
 import json
 import math
-import re
-from fractions import Fraction
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.core.artifact_graph import ArtifactGraphStore
 from src.core.dependency_mapping import CrossSectionObligation, MappingStatus
+from src.core.document_text import block_text, section_text
 from src.core.dependency_verifier import (
     _verify_must_precede,
     _verify_must_reference,
@@ -130,139 +140,16 @@ from src.core.schemas import (
     Constraint,
     ConstraintKind,
     Evidence,
+    EvidenceFinding,
     UnknownReason,
 )
 from src.dataset.schemas import DependencyRelation
-
-def _product(numbers: List[float]) -> float:
-    result = 1.0
-    for n in numbers:
-        result *= n
-    return result
-
-
-def _mean(numbers: List[float]) -> float:
-    return sum(numbers) / len(numbers)
-
-
-def _difference(numbers: List[float]) -> float:
-    return numbers[0] - sum(numbers[1:])
-
-
-def _ratio(numbers: List[float]) -> float:
-    return numbers[0] / numbers[1]
-
-
-def _percentage(numbers: List[float]) -> float:
-    return (numbers[0] / numbers[1]) * 100.0
-
-
-def _percentage_change(numbers: List[float]) -> float:
-    old, new = numbers
-    return ((new - old) / old) * 100.0
-
-
-def _power(numbers: List[float]) -> float:
-    base, exponent = numbers
-    return base ** exponent
-
-
-# Revision (Additional verifiers) plan, Fix B checklist item B2: "기존 합계
-# 재계산을 필요한 연산으로 확장" -- the plan's own 사칙연산/합계/비율·백분율
-# table row, plus "power" for Gold Labeling's sample_001 (0.998^999
-# miscalculated). Deliberately still one narrow, named set of concrete
-# operations, never a general expression evaluator -- "값 대입" (value
-# substitution) in the plan's text is satisfied by these operations
-# themselves taking already-substituted source values, not by adding an
-# arbitrary-formula eval path (which would be a real code-execution
-# surface over source content, not a narrow deterministic tool). Any
-# operation name not listed here is UNKNOWN/NOT_REPRESENTABLE, exactly
-# like an unimplemented ConstraintKind.
-_RECOMPUTE_OPERATIONS = {
-    "sum": sum,
-    "mean": _mean,
-    "product": _product,
-    "difference": _difference,
-    "ratio": _ratio,
-    "percentage": _percentage,
-    "percentage_change": _percentage_change,
-    "power": _power,
-}
-
-# None = any length >= 1 (sum/mean/product: a reduction over the whole
-# array). An explicit int = exactly that many operands -- ratio/
-# percentage/percentage_change/power read as binary operations on
-# [a, b] (percentage_change and power are order-sensitive: [old, new]
-# and [base, exponent] respectively), not well-defined for any other
-# arity, so a mismatched count is UNKNOWN/NOT_REPRESENTABLE ("입력 부족"),
-# never silently padded/truncated or crashed on.
-_RECOMPUTE_OPERATION_ARITY: Dict[str, Optional[int]] = {
-    "sum": None,
-    "mean": None,
-    "product": None,
-    "difference": None,
-    "ratio": 2,
-    "percentage": 2,
-    "percentage_change": 2,
-    "power": 2,
-}
-
-# A hard bound on how many source numbers a single recompute call will
-# read, not a preemptive wall-clock timeout -- every operation above is a
-# single linear pass with no recursion, so the real risk this guards
-# against is a pathologically large stored artifact, not a slow
-# algorithm. Reported as UnknownReason.SOLVER_TIMEOUT (the plan's "실행
-# 시간 한도") since that is the closest honest fit in the existing
-# vocabulary; the docstring is deliberately exact about what is and isn't
-# actually enforced, per this project's own standing rule against
-# claiming a stronger guarantee than the literal code provides.
-_MAX_RECOMPUTE_INPUTS = 10_000
-
-_FRACTION_PATTERN = re.compile(r"^[+-]?\d+/\d+$")
-
-
-def _coerce_recompute_number(raw: Any) -> float:
-    """B2's "분수" handling: accepts a plain JSON number, a decimal
-    string (``"3.5"``), or a simple ``"a/b"`` fraction string
-    (``"3/4"``, ``"-1/2"``) -- never a percentage string (``"12%"``):
-    whether that means ``0.12`` or ``12`` is genuinely ambiguous without
-    more context than a source array gives, so it is deliberately left
-    unparsed (a parse error, same as any other unsupported shape) rather
-    than guessed; the ``"percentage"``/``"percentage_change"``
-    *operations* exist instead for percentage computation. JSON
-    booleans are explicitly rejected even though ``isinstance(True,
-    int)`` is true in Python -- without this, a stray ``true``/``false``
-    in the source array would silently become ``1.0``/``0.0``. NaN/
-    Infinity are also rejected here (Python's ``json.loads`` accepts the
-    bare tokens ``NaN``/``Infinity``/``-Infinity`` by default, and
-    ``float("nan")``/``float("inf")`` happily parse too) -- a non-finite
-    source value would otherwise silently poison every downstream
-    comparison (see ``_recompute_verdict``'s own finiteness check for why
-    that is dangerous, not just unusual)."""
-    if isinstance(raw, bool):
-        raise ValueError(f"boolean {raw!r} is not a recompute input")
-    if isinstance(raw, (int, float)):
-        value = float(raw)
-    elif isinstance(raw, str):
-        stripped = raw.strip()
-        if _FRACTION_PATTERN.match(stripped):
-            try:
-                value = float(Fraction(stripped))
-            except ZeroDivisionError as exc:
-                # Fraction("1/0") raises ZeroDivisionError, not ValueError
-                # -- re-raised as ValueError so every call site that
-                # already catches (ValueError, TypeError) around this
-                # function (never just the source-array parse path) gets
-                # a clean UNKNOWN instead of an uncaught crash.
-                raise ValueError(f"{raw!r} has a zero denominator") from exc
-        else:
-            value = float(stripped)
-    else:
-        raise ValueError(f"{raw!r} is not a number, decimal string, or 'a/b' fraction string")
-    if not math.isfinite(value):
-        raise ValueError(f"{raw!r} is not a finite number (NaN/Infinity are not valid recompute inputs)")
-    return value
-
+from src.core.recompute_ops import (  # noqa: F401 -- aliases keep the old private names importable
+    MAX_RECOMPUTE_INPUTS as _MAX_RECOMPUTE_INPUTS,
+    RECOMPUTE_OPERATION_ARITY as _RECOMPUTE_OPERATION_ARITY,
+    RECOMPUTE_OPERATIONS as _RECOMPUTE_OPERATIONS,
+    coerce_recompute_number as _coerce_recompute_number,
+)
 
 # The three constraint kinds this checker can actually evaluate; CSP_SMT
 # and SYMBOLIC still always fall through to the final "not implemented"
@@ -526,6 +413,28 @@ class BasicConstraintChecker:
         tolerance_mode = values.get("tolerance_mode", "absolute")
         round_to = values.get("round_to")
 
+        if "operands" in values and "operation" in values and "source_ref" not in values:
+            evidence = self._anchor_gate(
+                constraint, artifact, values, observed,
+                self._check_recompute_inline(
+                    constraint, artifact, values, observed, tolerance, tolerance_mode, round_to
+                ),
+            )
+            anchor = values.get("observed_anchor")
+            return evidence.model_copy(
+                update={
+                    "findings": [
+                        EvidenceFinding(
+                            role="claim_result",
+                            artifact_id=artifact.artifact_id,
+                            block_id=values.get("anchor_block_id"),
+                            line=anchor.get("line") if isinstance(anchor, dict) else None,
+                            value=observed,
+                        )
+                    ]
+                }
+            )
+
         if "source_ref" in values and "operation" in values:
             return self._anchor_gate(
                 constraint, artifact, values, observed,
@@ -639,7 +548,20 @@ class BasicConstraintChecker:
                 f"checked artifact {artifact.artifact_id}@v{artifact.version} has no content to anchor observed in",
                 UnknownReason.MISSING_DEPENDENCY,
             )
-        for token in find_bare_number_tokens(stored.content):
+        # A declared-claim check anchors into ONE block's text (the string
+        # the render step computed the anchor against), not into the JSON
+        # envelope a real producer stores -- see ``document_text``. No
+        # ``anchor_block_id`` keeps the pre-B4 behavior: the stored content
+        # is itself the text.
+        anchor_block_id = values.get("anchor_block_id")
+        text = stored.content if anchor_block_id is None else block_text(stored.content, anchor_block_id)
+        if text is None:
+            return (
+                f"checked artifact {artifact.artifact_id}@v{artifact.version} has no block "
+                f"{anchor_block_id!r} to anchor observed in",
+                UnknownReason.MISSING_DEPENDENCY,
+            )
+        for token in find_bare_number_tokens(text):
             if (
                 token.line == line
                 and abs(token.value - observed) <= NUMERIC_MATCH_TOLERANCE
@@ -739,76 +661,145 @@ class BasicConstraintChecker:
                 missing_inputs=missing_inputs,
             )
 
-        if len(numbers) > _MAX_RECOMPUTE_INPUTS:
-            input_versions, missing_inputs = self._resolve_input_refs(constraint, [source_ref])
-            return Evidence(
+        source_label = f"source artifact {source_ref.artifact_id}@v{source_ref.version}"
+        expected, unknown = self._expected_from_numbers(
+            constraint, artifact, operation, numbers, extra_refs=[source_ref], source_label=source_label
+        )
+        if unknown is not None:
+            return unknown
+        assert expected is not None
+        input_versions, missing_inputs = self._resolve_input_refs(constraint, [source_ref])
+        return self._recompute_verdict(
+            constraint, artifact, expected=expected, observed=observed, tolerance=tolerance,
+            input_versions=input_versions, missing_inputs=missing_inputs,
+            mode=f"recomputed via {operation!r} from {source_ref.artifact_id}@v{source_ref.version}",
+            tolerance_mode=tolerance_mode, round_to=round_to,
+        )
+
+    def _expected_from_numbers(
+        self,
+        constraint: Constraint,
+        artifact: ArtifactRef,
+        operation: str,
+        numbers: List[float],
+        *,
+        extra_refs: List[ArtifactRef],
+        source_label: str,
+    ) -> Tuple[Optional[float], Optional[Evidence]]:
+        """The one place a RECOMPUTE operation is applied to its numbers --
+        shared by the stored-source mode and the inline-operands mode
+        (B4), so the size bound, the per-operation arity rule and the
+        not-representable handling cannot differ between them. Returns
+        ``(expected, None)`` or ``(None, UNKNOWN evidence)``; ``extra_refs``
+        are the refs (beyond ``constraint.applies_to``) the verdict
+        consulted, routed through ``_resolve_input_refs`` exactly as
+        before. ``source_label`` only words the detail text."""
+
+        def _unknown(detail: str, reason: UnknownReason) -> Tuple[None, Evidence]:
+            input_versions, missing_inputs = self._resolve_input_refs(constraint, extra_refs)
+            return None, Evidence(
                 constraint_id=constraint.constraint_id,
                 outcome=CheckOutcome.UNKNOWN,
                 checked_artifact=artifact,
-                detail=(
-                    f"source artifact {source_ref.artifact_id}@v{source_ref.version} has "
-                    f"{len(numbers)} values, over this checker's {_MAX_RECOMPUTE_INPUTS}-value "
-                    "execution bound -- not recomputed"
-                ),
-                unknown_reason=UnknownReason.SOLVER_TIMEOUT,
+                detail=detail,
+                unknown_reason=reason,
                 input_versions=input_versions,
                 missing_inputs=missing_inputs,
             )
 
+        if len(numbers) > _MAX_RECOMPUTE_INPUTS:
+            return _unknown(
+                f"{source_label} has {len(numbers)} values, over this checker's "
+                f"{_MAX_RECOMPUTE_INPUTS}-value execution bound -- not recomputed",
+                UnknownReason.SOLVER_TIMEOUT,
+            )
         required_arity = _RECOMPUTE_OPERATION_ARITY[operation]
         if required_arity is not None and len(numbers) != required_arity:
-            input_versions, missing_inputs = self._resolve_input_refs(constraint, [source_ref])
-            return Evidence(
-                constraint_id=constraint.constraint_id,
-                outcome=CheckOutcome.UNKNOWN,
-                checked_artifact=artifact,
-                detail=(
-                    f"operation {operation!r} requires exactly {required_arity} source value(s), "
-                    f"source artifact {source_ref.artifact_id}@v{source_ref.version} has "
-                    f"{len(numbers)} -- insufficient input, not guessed at"
-                ),
-                unknown_reason=UnknownReason.NOT_REPRESENTABLE,
-                input_versions=input_versions,
-                missing_inputs=missing_inputs,
+            return _unknown(
+                f"operation {operation!r} requires exactly {required_arity} source value(s), "
+                f"{source_label} has {len(numbers)} -- insufficient input, not guessed at",
+                UnknownReason.NOT_REPRESENTABLE,
             )
         if required_arity is None and not numbers:
-            input_versions, missing_inputs = self._resolve_input_refs(constraint, [source_ref])
-            return Evidence(
-                constraint_id=constraint.constraint_id,
-                outcome=CheckOutcome.UNKNOWN,
-                checked_artifact=artifact,
-                detail=(
-                    f"source artifact {source_ref.artifact_id}@v{source_ref.version} has no values "
-                    f"-- cannot recompute {operation!r} over an empty input"
-                ),
-                unknown_reason=UnknownReason.NOT_REPRESENTABLE,
-                input_versions=input_versions,
-                missing_inputs=missing_inputs,
+            return _unknown(
+                f"{source_label} has no values -- cannot recompute {operation!r} over an empty input",
+                UnknownReason.NOT_REPRESENTABLE,
             )
-
         try:
-            expected = float(_RECOMPUTE_OPERATIONS[operation](numbers))
+            return float(_RECOMPUTE_OPERATIONS[operation](numbers)), None
         except (ZeroDivisionError, ValueError, OverflowError, TypeError) as exc:
             # Division by zero (ratio/percentage/percentage_change), a
             # negative base with a fractional exponent (power -> complex,
             # which float() then rejects), or an overflowing power -- all
             # genuinely "cannot represent this result", never a crash and
             # never silently coerced to some placeholder number.
-            input_versions, missing_inputs = self._resolve_input_refs(constraint, [source_ref])
+            return _unknown(
+                f"operation {operation!r} on {numbers!r} is not representable as a real number ({exc})",
+                UnknownReason.NOT_REPRESENTABLE,
+            )
+
+    def _check_recompute_inline(
+        self,
+        constraint: Constraint,
+        artifact: ArtifactRef,
+        values: Dict[str, Any],
+        observed: float,
+        tolerance: float,
+        tolerance_mode: str,
+        round_to: Optional[int],
+    ) -> Evidence:
+        """Third RECOMPUTE mode (B4): ``values`` carries ``operation`` and
+        the claim's own ``operands``; this checker applies the operation
+        itself. It verifies that the stated result follows from the stated
+        operands -- NOT that the operands are right, so it is not the
+        "independent source" mode (that is the stored ``source_ref`` mode
+        above) and is worded accordingly in the evidence detail. The
+        operands live inside the checked artifact's own claim, so no extra
+        input ref exists: a change to the artifact itself is what
+        invalidates the verdict."""
+        operation = values["operation"]
+        if operation not in _RECOMPUTE_OPERATIONS:
+            input_versions, missing_inputs = self._resolve_input_refs(constraint, [])
             return Evidence(
                 constraint_id=constraint.constraint_id,
                 outcome=CheckOutcome.UNKNOWN,
                 checked_artifact=artifact,
-                detail=f"operation {operation!r} on {numbers!r} is not representable as a real number ({exc})",
+                detail=(
+                    f"unsupported recompute operation {operation!r} -- only "
+                    f"{sorted(_RECOMPUTE_OPERATIONS)} implemented this stage"
+                ),
                 unknown_reason=UnknownReason.NOT_REPRESENTABLE,
                 input_versions=input_versions,
                 missing_inputs=missing_inputs,
             )
-        input_versions, missing_inputs = self._resolve_input_refs(constraint, [source_ref])
+        try:
+            raw_operands = values["operands"]
+            if not isinstance(raw_operands, (list, tuple)):
+                raise ValueError("operands is not a list")
+            numbers = [_coerce_recompute_number(n) for n in raw_operands]
+        except (ValueError, TypeError) as exc:
+            input_versions, missing_inputs = self._resolve_input_refs(constraint, [])
+            return Evidence(
+                constraint_id=constraint.constraint_id,
+                outcome=CheckOutcome.UNKNOWN,
+                checked_artifact=artifact,
+                detail=f"declared operands are not a list of finite numbers ({exc}) -- cannot recompute",
+                unknown_reason=UnknownReason.NOT_REPRESENTABLE,
+                input_versions=input_versions,
+                missing_inputs=missing_inputs,
+            )
+        expected, unknown = self._expected_from_numbers(
+            constraint, artifact, operation, numbers, extra_refs=[],
+            source_label=f"the declared operands of {artifact.artifact_id}",
+        )
+        if unknown is not None:
+            return unknown
+        assert expected is not None
+        input_versions, missing_inputs = self._resolve_input_refs(constraint, [])
         return self._recompute_verdict(
             constraint, artifact, expected=expected, observed=observed, tolerance=tolerance,
             input_versions=input_versions, missing_inputs=missing_inputs,
-            mode=f"recomputed via {operation!r} from {source_ref.artifact_id}@v{source_ref.version}",
+            mode=f"recomputed via {operation!r} from the claim's {len(numbers)} declared operand(s)",
             tolerance_mode=tolerance_mode, round_to=round_to,
         )
 
@@ -1007,7 +998,7 @@ class BasicConstraintChecker:
         )
 
         stored_target = self._store.get_version(artifact.artifact_id, artifact.version)
-        target_content = stored_target.content if stored_target is not None else None
+        target_content = section_text(stored_target.content) if stored_target is not None else None
 
         if relation == DependencyRelation.MUST_REFERENCE:
             rendered = {artifact.artifact_id: target_content} if target_content is not None else {}
@@ -1034,7 +1025,7 @@ class BasicConstraintChecker:
             source_content = None
             if source_ref_obj is not None:
                 stored_source = self._store.get_version(source_ref_obj.artifact_id, source_ref_obj.version)
-                source_content = stored_source.content if stored_source is not None else None
+                source_content = section_text(stored_source.content) if stored_source is not None else None
             rendered = {}
             if source_section_id and source_content is not None:
                 rendered[source_section_id] = source_content
@@ -1071,7 +1062,56 @@ class BasicConstraintChecker:
             unknown_reason=record.unknown_reason,
             input_versions=input_versions,
             missing_inputs=missing_inputs,
+            findings=_shared_value_findings(record.shared_value_record, mismatching_only=True),
         )
+
+
+def _shared_value_findings(record: Any, *, mismatching_only: bool) -> List[EvidenceFinding]:
+    """Located facts from a B3 record. For a FAIL only the usages that
+    actually disagree with the source are listed as ``target_usage`` (a
+    restatement that agreed is not what needs fixing); the source
+    definition they were compared to and any source-side ambiguity are
+    always listed so the router can tell a target mismatch from a
+    contradiction in the source itself."""
+    if record is None:
+        return []
+    findings: List[EvidenceFinding] = []
+    source_value_by_id = {d.semantic_id: d.value for d in record.source_definitions}
+    for definition in record.source_definitions:
+        findings.append(
+            EvidenceFinding(
+                role="source_definition",
+                artifact_id=definition.source_section_id,
+                line=definition.matched_at_line,
+                semantic_id=definition.semantic_id,
+                value=definition.value,
+            )
+        )
+    for usage in record.target_usages:
+        source_value = source_value_by_id.get(usage.semantic_id)
+        disagrees = source_value is not None and abs(usage.value - source_value) > NUMERIC_MATCH_TOLERANCE
+        if mismatching_only and not disagrees:
+            continue
+        findings.append(
+            EvidenceFinding(
+                role="target_usage",
+                artifact_id=usage.target_section_id,
+                line=usage.matched_at_line,
+                semantic_id=usage.semantic_id,
+                value=usage.value,
+            )
+        )
+    for occurrence in record.ambiguous_source_occurrences:
+        findings.append(
+            EvidenceFinding(
+                role="source_ambiguity",
+                artifact_id=occurrence.source_section_id,
+                line=occurrence.matched_at_line,
+                semantic_id=occurrence.semantic_id,
+                value=occurrence.value,
+            )
+        )
+    return findings
 
 
 __all__ = ["BasicConstraintChecker"]
