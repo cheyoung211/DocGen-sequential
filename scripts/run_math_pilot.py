@@ -15,6 +15,12 @@ What one invocation does, per sample and per ARM:
   no checks. The Stage 0 P4 trigger-only control. (A comparison against a run
   with the pre-B4 prompt needs the pre-B4 commit; this script cannot make it.)
 
+The dependency verifier (Fix C, C4/C5: must_reference/must_precede checks and
+citation repair) is set by ``--dependency-verifier`` and applied the SAME way
+in both arms (default on), so the arms still differ in the math trigger only;
+its summary is recorded per run and per arm (I2 asks the pilot to cover every
+error family).
+
 and for each ``verifier`` run, optionally the SOURCE-CHANGE experiment
 (``--source-change``) on a COPY of the finished run's sections (the run's own
 outputs are never modified): re-verify the final artifacts from scratch, change
@@ -191,6 +197,7 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
 
     metadata = run_result.get("additional_verifier_metadata") or {}
     verification = metadata.get("math_verification_summary")
+    dependency = metadata.get("dependency_verification_summary")
     token_usage = run_result.get("token_usage") or {}
     return {
         "project_dir": str(project_dir),
@@ -217,6 +224,10 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
         "verification": verification,
         "unresolved_kinds": dict(Counter(u["kind"] for u in (verification or {}).get("unresolved", []))),
         "math_verifier_enabled": metadata.get("math_verifier_enabled"),
+        # Fix C / C4-C5 (I2: the pilot records every family it ran)
+        "dependency_verification": dependency,
+        "dependency_unresolved_kinds": dict(Counter(u["kind"] for u in (dependency or {}).get("unresolved", []))),
+        "dependency_verifier_enabled": metadata.get("dependency_verifier_enabled"),
         "text_agent_prompt_hash": metadata.get("text_agent_prompt_hash"),
         "code_commit": metadata.get("code_commit"),
     }
@@ -617,6 +628,13 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 )
             } if verification else None,
             "verified_runs": sum(1 for v in verification if v.get("verified")),
+            "dependency": {
+                key: sum((r.get("dependency_verification") or {}).get(key, 0) for r in runs) for key in (
+                    "obligations_total", "unmapped_obligations", "reference_obligations", "reference_pass",
+                    "reference_fail", "reference_unknown", "order_obligations", "order_pass", "order_fail",
+                    "order_unknown", "repairs_attempted", "repairs_succeeded", "checks_executed",
+                )
+            } if any(r.get("dependency_verification") for r in runs) else None,
         }
     if {"verifier", "no_trigger"} <= set(summary):
         a, b = summary["verifier"], summary["no_trigger"]
@@ -625,7 +643,10 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             "total_tokens": a["total_tokens"] - b["total_tokens"],
             "generation_attempts": a["generation_attempts"] - b["generation_attempts"],
             "elapsed_s": a["elapsed_s"] - b["elapsed_s"],
-            "note": "same prompt and render in both arms; sampling noise is NOT controlled (one run per cell).",
+            "note": (
+                "same prompt and render in both arms, and the same dependency-verifier setting; only the math "
+                "trigger differs; sampling noise is NOT controlled (one run per cell)."
+            ),
         }
     return summary
 
@@ -714,6 +735,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--experiment-repair", action="store_true",
                         help="let the experiment's re-verification REPAIR (extra model calls); default is report-only")
     parser.add_argument("--inject", choices=("auto", "always", "never"), default="auto")
+    parser.add_argument(
+        "--dependency-verifier", choices=("on", "off"), default="on",
+        help="Fix C must_reference/must_precede checks + citation repair, applied identically in BOTH arms "
+             "(the arms still differ only in the math trigger). 'off' reproduces the B5-only setting.",
+    )
     args = parser.parse_args(argv)
 
     out_dir = Path(args.out_dir)
@@ -724,12 +750,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             integrator_model=args.integrator_model, output_dir=str(out_dir / arm), seed=args.seed,
             math_verification_enabled=(arm == "verifier"),
             max_math_repair_rounds=args.max_math_repair_rounds, math_time_budget_s=args.math_time_budget_s,
+            dependency_verification_enabled=(args.dependency_verifier == "on"),
         )
 
     config = {
         "planner_model": args.planner_model, "text_model": args.text_model, "sample_ids": list(args.ids),
         "arms": list(args.arms), "iterations": args.iterations, "seed": args.seed,
         "max_math_repair_rounds": args.max_math_repair_rounds, "math_time_budget_s": args.math_time_budget_s,
+        "dependency_verifier": args.dependency_verifier,
     }
     items = load_items(Path(args.dataset), args.ids)
     report = run_pilot(

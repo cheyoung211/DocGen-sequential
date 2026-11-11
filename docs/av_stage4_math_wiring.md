@@ -7,6 +7,11 @@ Notion "Revision (Additional verifiers)" §4 권장 구현 순서 4단계("B4–
 `\end{}` 앞의 결과 거부), §3의 scope 처리(다른 scope → 이제 비교하지 않음), §6의 선언 없는 의무(이제
 `shared_value_not_checked` 미해결)는 B5에서 고쳤다. 이 문서의 해당 문장은 B4 시점의 기록이다.
 
+**C4/C5 이후 바뀐 것** (`docs/av_stage4_c4_c5_dependency_wiring.md`): 같은 런타임이 dependency 검사도
+돌린다. 복구 예산·카운터는 family별로 따로 센다 (§5의 "블록당 `max_repair_rounds`"는 이제 family마다).
+요약은 두 개로 나뉜다 (`summary()`는 math, `dependency_summary()`는 dependency). 수리 루프가 라운드
+한도에서 끝날 때도 `repair_budget_exhausted`를 남긴다.
+
 **이번 라운드에 하지 않은 것** (사용자 지시: "먼저 B4"): B5(MVP 검증·실제 모델 pilot), C4/C5의
 미완 항목, I1/I2(LangGraph 모드를 CLI에 연결, 실제 모델 pilot), G1–G5(gold·평가), B6.
 

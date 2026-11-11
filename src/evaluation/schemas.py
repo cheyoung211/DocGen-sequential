@@ -250,9 +250,8 @@ class AdditionalVerifierRunMetadata(BaseModel):
     ``TextAgent.enabled_validators["markdown_emphasis"]`` value, not a
     hardcoded constant, since an ablation run can still disable it.
     ``math_verifier_enabled``/``dependency_verifier_enabled`` (Fix B/C)
-    remain ``False``: unlike Fix A, those need a production
-    ``ConstraintProvider`` that does not exist in this pipeline yet (see
-    the Stage 0 doc's "Known gap").
+    default to ``False`` here; since B4 (math) and C4/C5 (dependency) the
+    pipeline passes the trigger it actually applied.
 
     ``code_commit`` alone is not a reliable prompt/config identifier: it
     only pins what was committed, not what is actually on disk if the
@@ -297,6 +296,12 @@ class AdditionalVerifierRunMetadata(BaseModel):
     #: ``src.evaluation`` must not import ``src.core`` (core imports this
     #: module).
     math_verification_summary: Optional[Dict[str, Any]] = None
+    #: ``DependencyVerificationSummary.model_dump()`` (Fix C / C4-C5): the
+    #: must_reference/must_precede checks and unmapped obligations on the
+    #: real execution path. None when that trigger was off or never reached.
+    #: ``dependency_verifier_enabled`` above is that trigger -- the
+    #: generation side of Fix C (C2) runs regardless of it.
+    dependency_verification_summary: Optional[Dict[str, Any]] = None
     plan_doc_version: str = "2026-10-28"
     code_commit: Optional[str] = None
     git_dirty: Optional[bool] = None

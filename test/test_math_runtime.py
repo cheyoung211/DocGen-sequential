@@ -595,6 +595,8 @@ class PipelineRunTest(unittest.TestCase):
         pipeline.output_base = Path(tmp)
         pipeline.max_compile_repair_attempts = 0
         pipeline.math_verification_enabled = enabled
+        # B4/B5 scope: the math family only (the dependency family has its own tests).
+        pipeline.dependency_verification_enabled = False
         pipeline.max_math_repair_rounds = 2
         pipeline.math_time_budget_s = None
         return pipeline, assembler

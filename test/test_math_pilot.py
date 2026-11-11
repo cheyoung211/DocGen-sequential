@@ -83,6 +83,8 @@ def _pipeline(tmp: str, responses: List[str], sections, dependencies=None, *, en
     pipeline.output_base = Path(tmp)
     pipeline.max_compile_repair_attempts = 0
     pipeline.math_verification_enabled = enabled
+    # B4/B5 scope: the math family only (the dependency family has its own tests).
+    pipeline.dependency_verification_enabled = False
     pipeline.max_math_repair_rounds = 2
     pipeline.math_time_budget_s = None
     pipeline.last_run = None
@@ -261,6 +263,7 @@ class OrchestrationTest(unittest.TestCase):
             self.assertEqual(made["verifier"].llm.calls, 4)
             self.assertIn("verifier_minus_no_trigger", arms)
             self.assertIn("sampling noise", arms["verifier_minus_no_trigger"]["note"])
+            self.assertIsNone(arms["verifier"]["dependency"])  # this helper runs the math family only
             self.assertEqual(len(report["source_change"]), 1)  # only the verifier arm gets the experiment
             self.assertTrue(report["source_change"][0]["exercised"])
             on_disk = json.loads((Path(tmp) / "report" / "pilot_report.json").read_text(encoding="utf-8"))

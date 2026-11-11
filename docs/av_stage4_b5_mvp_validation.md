@@ -18,6 +18,7 @@ Notion "Revision (Additional verifiers)" §2 B5:
   스크립트 LLM 테스트만으로 완료 처리하지 않는다 (I2와 같은 원칙).
 
 이번 라운드에서 하지 않은 것: C4/C5 잔여, I1/I2, G1–G5, B6.
+(C4/C5는 다음 라운드에서 실제 실행 경로에 연결했다: `docs/av_stage4_c4_c5_dependency_wiring.md`.)
 
 ## 1. 시나리오 ↔ 검증
 
@@ -150,6 +151,11 @@ python scripts/run_math_pilot.py \
   --planner-model <model> --text-model <model> --integrator-model <model> \
   --source-change --out-dir outputs/math_pilot_b5
 ```
+
+**C4/C5 이후 (2026-11-11)**: 같은 명령이 dependency 검사(`must_reference`/`must_precede`, 인용 수리)도
+두 arm에 똑같이 켜고 돌린다 (`--dependency-verifier on`이 기본값). arm 간 차이는 여전히 math trigger
+하나다. B5만 보던 설정을 재현하려면 `--dependency-verifier off`를 붙인다.
+`docs/av_stage4_c4_c5_dependency_wiring.md` §6 참고.
 
 pilot이 답해야 할 것: 모델이 `math_claims`/placeholder 규약을 지키는가(선언 비율, 렌더 거부율과 사유),
 그로 인한 추가 호출·토큰(`verifier_minus_no_trigger`), 실제 수리 성공률, 미해결 종류 분포, 자연 발생

@@ -361,6 +361,12 @@ REMEDIATION_HINTS: Dict[str, str] = {
         "value consistently throughout the block(s) that define it, as the error message "
         "lists, and keep the `shared_values` declaration."
     ),
+    "dependency_missing_reference": (
+        "This section is required to cite another section and does not. Keep the block's "
+        "existing content, and add a citation with \\Cref{} using one of the exact labels "
+        "the error message lists (copy the label string as given). Mentioning the other "
+        "section by name or number in prose is not a citation."
+    ),
     "figure_asset_mismatch": (
         "This figure_reference block's \"asset_id\" must be exactly the "
         "asset_id given for this block_id in the request -- do not invent or "
@@ -1200,8 +1206,15 @@ class TextAgent:
                 # -- surfaced regardless of draft status so a legitimate
                 # forward reference is never silently dropped the way a
                 # genuine content-read dependency's unmet excerpt is.
+                # C4/C5 (2026-11-11): the line now names the section label
+                # to cite. The plan's C2 asks for the label to use, and the
+                # dependency verifier only accepts a real reference command
+                # with an allowed label -- the section label ``sec:<id>``
+                # is always one (dependency_mapping) and always exists in
+                # the label registry (DocumentGraph.set_blueprint).
                 lines.append(
-                    f"- {source_id} ({source_node.title}) [{relation}]: {note.get('description')}"
+                    f"- {source_id} ({source_node.title}) [{relation}]: {note.get('description')} "
+                    f"-- cite it with \\Cref{{sec:{source_id}}}; naming the section in prose is not a citation."
                 )
                 continue
 

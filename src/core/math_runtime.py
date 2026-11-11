@@ -51,6 +51,23 @@ redrafted by the pipeline's own ``_redraft_stale_dependents_until_settled``
 through ``RepairOperationExecutor``. What the two modes share is the
 checker, the input provider, and ``route_failure``.
 
+Fix C / C4-C5 (2026-11-11): the same runtime also runs the
+``must_reference``/``must_precede`` checks on this path
+(``dependency_checks_enabled``). Until then the legacy CLI never checked
+them at all -- ``DependencyConstraintProvider`` and the checker existed,
+but only the controller-mode tests called them. They go through the SAME
+mirror, ``ToolExecutor`` and ``BasicConstraintChecker._check_dependency``
+as everything else here, so version binding and invalidation are the
+store's (a target's old PASS stops being live when the target or its source
+gets a new version). Routing (``route_reference_failure``): a missing
+required citation patches ONE prose block of the target section; a
+``must_precede`` violation is a blueprint-order fact no block patch can
+change and the legacy pipeline has no replan step, so it is listed
+unresolved and never "repaired". The two families report separately
+(``summary()`` for math, ``dependency_summary()`` for references, order and
+mapping) and each keeps its own repair budget and counters, so neither can
+make the other read as verified.
+
 Repair routing (``route_failure``, the plan's "FAIL은 관련 block 복구에,
 source의 오류·모순은 필요한 상류 복구에"):
 
@@ -68,12 +85,13 @@ source의 오류·모순은 필요한 상류 복구에"):
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
-from src.common.schemas import ContentBlock, TextAgentOutput
+from src.common.schemas import ContentBlock, SemanticBlockType, TextAgentOutput
 from src.common.state import DocumentGraph, NodeStatus, NodeType
 from src.core.artifact_graph import ArtifactGraphStore
 from src.core.dependency_constraint_provider import DependencyConstraintProvider
@@ -100,10 +118,30 @@ from src.core.tool_executor import ToolExecutor
 from src.dataset.schemas import DependencyRelation
 
 _SHARED_VALUE_RELATIONS = (DependencyRelation.MUST_REUSE, DependencyRelation.MUST_BE_CONSISTENT_WITH)
+#: Relations the dependency family checks on this path (C4/C5). The two
+#: shared-value relations are checked by the math family (B3/B4) and
+#: reported in ``summary()``, never counted twice.
+_REFERENCE_RELATIONS = (DependencyRelation.MUST_REFERENCE, DependencyRelation.MUST_PRECEDE)
+
+#: Block kinds that hold prose a ``\\Cref`` can sit in. A missing citation is
+#: never routed into an equation/table/figure/notation block -- regenerating
+#: one of those to add a sentence would damage a block that is not wrong.
+_CITING_BLOCK_TYPES = frozenset({
+    SemanticBlockType.PARAGRAPH, SemanticBlockType.KEY_TAKEAWAY, SemanticBlockType.DEFINITION,
+    SemanticBlockType.WARNING, SemanticBlockType.CASE_STUDY, SemanticBlockType.COMPARISON,
+    SemanticBlockType.LIST, SemanticBlockType.THEOREM, SemanticBlockType.PROOF_SKETCH,
+})
 
 #: Event kinds that describe a REPAIR and therefore only matter while the
 #: block they concern is still unresolved (see ``MathVerificationRuntime.summary``).
 _STATE_BOUND_EVENT_KINDS = frozenset({"repair_not_carried_out", "repair_budget_exhausted"})
+
+#: ``UnresolvedItem.family`` values. ``"all"`` is a failure of the checking
+#: machinery itself (an internal error, an unreadable blocks.json) that may
+#: have hidden a verdict of either family, so it is listed in both summaries.
+FAMILY_MATH = "math"
+FAMILY_DEPENDENCY = "dependency"
+FAMILY_ALL = "all"
 
 #: ``(settled, redrafted_section_ids)`` -- what the pipeline's redraft hook
 #: reports after redrafting every already-drafted dependent whose source
@@ -123,6 +161,12 @@ class RepairRoute(BaseModel):
     reason: str
     feedback: str
     error_code: str
+    #: Which verifier family asked for this repair; each family has its own
+    #: per-block repair budget and its own counters.
+    family: str = FAMILY_MATH
+    #: The constraint the repair is meant to satisfy (set for the dependency
+    #: family, whose verdict is about a section, not a block).
+    constraint_id: Optional[str] = None
 
 
 class UnresolvedItem(BaseModel):
@@ -130,12 +174,15 @@ class UnresolvedItem(BaseModel):
     ``math_fail``, ``math_unknown``, ``shared_value_fail``,
     ``shared_value_unknown``, ``shared_value_not_checked``,
     ``repair_not_carried_out``, ``repair_budget_exhausted``,
-    ``check_not_executed``, ``latest_version_unverified``."""
+    ``check_not_executed``, ``latest_version_unverified`` (math family), and
+    ``reference_fail``, ``reference_unknown``, ``order_fail``,
+    ``order_unknown``, ``dependency_unmapped`` (dependency family)."""
 
     kind: str
     artifact_id: str
     constraint_id: Optional[str] = None
     detail: str = ""
+    family: str = FAMILY_MATH
 
 
 class MathVerificationSummary(BaseModel):
@@ -166,6 +213,42 @@ class MathVerificationSummary(BaseModel):
     declaration_conflicts: Dict[str, str] = Field(default_factory=dict)
     #: obligation key -> {symbol: why it was not compared} (B5: declared scopes differ)
     declarations_not_compared: Dict[str, Dict[str, str]] = Field(default_factory=dict)
+    verified: bool = False
+
+
+class DependencyVerificationSummary(BaseModel):
+    """Fix C / C4-C5: what the dependency family established on the real
+    execution path. Covers ``must_reference``, ``must_precede`` and every
+    obligation that did not map to real sections (any relation). The
+    shared-value relations (``must_reuse``/``must_be_consistent_with``) are
+    checked by the math family and appear in ``MathVerificationSummary``;
+    ``shared_value_obligations_in_math_summary`` says how many, so a reader
+    knows they exist and where they are. When the math family is off they
+    are listed here as ``shared_value_not_checked`` instead -- never
+    dropped. ``verified`` is about THIS summary's scope only (see ``scope``):
+    nothing unresolved AND at least one reference/order verdict decided."""
+
+    enabled: bool = True
+    scope: str = (
+        "must_reference, must_precede, unmapped obligations of every relation; "
+        "must_reuse/must_be_consistent_with are in math_verification_summary"
+    )
+    obligations_total: int = 0
+    unmapped_obligations: int = 0
+    reference_obligations: int = 0
+    reference_pass: int = 0
+    reference_fail: int = 0
+    reference_unknown: int = 0
+    order_obligations: int = 0
+    order_pass: int = 0
+    order_fail: int = 0
+    order_unknown: int = 0
+    shared_value_obligations_in_math_summary: int = 0
+    repairs_attempted: int = 0
+    repairs_succeeded: int = 0
+    checks_executed: int = 0
+    check_latency_s_total: float = 0.0
+    unresolved: List[UnresolvedItem] = Field(default_factory=list)
     verified: bool = False
 
 
@@ -290,6 +373,90 @@ def route_failure(
     )
 
 
+_WORD = re.compile(r"[^\W\d_]{3,}", re.UNICODE)
+_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "its", "are", "was", "were", "has", "have", "into",
+    "section", "must", "should", "use", "uses", "used", "using", "same",
+})
+
+
+def _words(text: str) -> Set[str]:
+    return {w.lower() for w in _WORD.findall(text or "")} - _STOPWORDS
+
+
+def choose_citing_block(
+    blocks: List[ContentBlock], obligation: CrossSectionObligation, source_title: str = ""
+) -> Tuple[Optional[str], str]:
+    """Which block of the target section should carry a missing required
+    citation. Returns ``(block_id, rule)``; ``(None, why)`` when the section
+    has no prose block to put a citation in.
+
+    Not a verdict -- the citation check itself runs again on the new
+    version and decides. The rule only picks WHERE to add a sentence, and
+    is deterministic and named so the choice can be audited: among prose
+    blocks (``_CITING_BLOCK_TYPES``), the one sharing the most words with
+    the dependency's description and the source section's title (the
+    sentence most likely to be about the source); on a tie, the earliest
+    such block (a citation to earlier material reads naturally where the
+    section first relies on it)."""
+    candidates = [b for b in blocks if b.block_id is not None and b.type in _CITING_BLOCK_TYPES]
+    if not candidates:
+        return None, "the target section has no prose block that can carry a citation"
+    wanted = _words(obligation.description) | _words(source_title)
+    scored = [(len(wanted & (_words(b.content) | _words(b.title or ""))), -i, b) for i, b in enumerate(candidates)]
+    best_score, _, best = max(scored, key=lambda t: (t[0], t[1]))
+    if best_score > 0:
+        return best.block_id, (
+            f"the prose block sharing the most words ({best_score}) with the dependency description and source "
+            "title; earliest on a tie"
+        )
+    return best.block_id, "no prose block shares words with the dependency description; the first prose block"
+
+
+def route_reference_failure(
+    evidence: Evidence,
+    obligation: CrossSectionObligation,
+    store: ArtifactGraphStore,
+    *,
+    source_title: str = "",
+) -> Optional[RepairRoute]:
+    """Fix C / C4: where a non-PASS dependency verdict is repaired.
+
+    - ``must_reference`` FAIL (no real reference command in the target
+      cites any allowed label) -> one prose block of the TARGET section
+      (``choose_citing_block``). The source is never touched: a missing
+      citation is the citing side's defect.
+    - ``must_precede`` FAIL -> ``None``. The verdict is about the
+      blueprint's section order; regenerating any block's text cannot
+      change it, and this pipeline assembles in blueprint order with no
+      replan step. The caller lists it unresolved.
+    - anything else (UNKNOWN, PASS) -> ``None``."""
+    if evidence.outcome != CheckOutcome.FAIL or obligation.relation != DependencyRelation.MUST_REFERENCE:
+        return None
+    target_section = evidence.checked_artifact.artifact_id
+    blocks = parse_content_blocks(_content(store, target_section)) or []
+    block_id, rule = choose_citing_block(blocks, obligation, source_title)
+    if block_id is None:
+        return None
+    labels = ", ".join(f"\\Cref{{{label}}}" for label in obligation.allowed_labels)
+    source = obligation.matched_source_section_id
+    return RepairRoute(
+        section_id=target_section,
+        block_id=block_id,
+        direction="target",
+        reason=f"required citation of section {source!r} is missing; patching {rule}",
+        feedback=(
+            f"[{evidence.constraint_id}] {evidence.detail} Requirement: {obligation.description} "
+            f"Keep this block's existing content and meaning, and add a sentence (or clause) that cites the "
+            f"source with a real reference command, using exactly one of: {labels}. Writing the section's "
+            "name or number in prose does not count as a citation."
+        ),
+        error_code="dependency_missing_reference",
+        family=FAMILY_DEPENDENCY,
+        constraint_id=evidence.constraint_id,
+    )
+
+
 class MathVerificationRuntime:
     """See the module docstring. Constructed once per ``DocGenPipeline.run``
     when math verification is enabled; ``verify_and_repair_section`` is
@@ -310,7 +477,18 @@ class MathVerificationRuntime:
         max_repair_rounds: int = 2,
         time_budget_s: Optional[float] = None,
         log: Callable[[str], None] = lambda _message: None,
+        math_checks_enabled: bool = True,
+        dependency_checks_enabled: bool = False,
     ) -> None:
+        """``math_checks_enabled``/``dependency_checks_enabled`` are the two
+        families' triggers (``--disable-math-verifier`` /
+        ``--disable-dependency-verifier``). The pipeline builds this runtime
+        when either is on; a family that is off runs no check, no repair,
+        and its summary is not reported as a result. ``dependency_checks_
+        enabled`` defaults to False so a caller that only wanted the B4
+        math runtime gets exactly that."""
+        self.math_checks_enabled = math_checks_enabled
+        self.dependency_checks_enabled = dependency_checks_enabled
         self._graph = graph
         self._text_agent = text_agent
         self._request_id = request_id
@@ -341,14 +519,17 @@ class MathVerificationRuntime:
         )
 
         self._block_section: Dict[str, str] = {}
-        self._repairs_per_block: Dict[Tuple[str, str], int] = {}
+        #: (family, section, block) -> repair rounds spent. Per family: a
+        #: block patched once for a citation has not used up its budget
+        #: for a wrong calculation, and vice versa.
+        self._repairs_per_block: Dict[Tuple[str, str, str], int] = {}
         self._coverage_by_section: Dict[str, MathVerificationReport] = {}
         self._events: List[UnresolvedItem] = []
-        self._repairs_attempted = 0
-        self._repairs_succeeded = 0
+        self._repairs_attempted: Dict[str, int] = {FAMILY_MATH: 0, FAMILY_DEPENDENCY: 0}
+        self._repairs_succeeded: Dict[str, int] = {FAMILY_MATH: 0, FAMILY_DEPENDENCY: 0}
         self._repairs_upstream = 0
-        self._checks_executed = 0
-        self._check_latency_s = 0.0
+        self._checks_executed: Dict[str, int] = {FAMILY_MATH: 0, FAMILY_DEPENDENCY: 0}
+        self._check_latency_s: Dict[str, float] = {FAMILY_MATH: 0.0, FAMILY_DEPENDENCY: 0.0}
 
     # ------------------------------------------------------------------
     # mirror
@@ -370,7 +551,10 @@ class MathVerificationRuntime:
             output = TextAgentOutput.model_validate_json(path.read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001 -- an unreadable mirror input is reported, not fatal
             self._add_event(
-                UnresolvedItem(kind="check_not_executed", artifact_id=node_id, detail=f"cannot read blocks.json: {exc}")
+                UnresolvedItem(
+                    kind="check_not_executed", artifact_id=node_id, detail=f"cannot read blocks.json: {exc}",
+                    family=FAMILY_ALL,
+                )
             )
             return False
 
@@ -410,7 +594,7 @@ class MathVerificationRuntime:
                 read_input_versions=source_refs, produced_by="mirror",
             )
         section = self.store.latest(node_id)
-        if section is not None:
+        if section is not None and self.math_checks_enabled:
             # Coverage (declared vs uncovered numeric literals) for the
             # CURRENT version; a check with no constraints produces no
             # verdict, only the report.
@@ -423,19 +607,21 @@ class MathVerificationRuntime:
     # checks (all through the one ToolExecutor/MathVerifier)
     # ------------------------------------------------------------------
 
-    def _run_check(self, ref: ArtifactRef, constraints: List[Constraint], context: Dict) -> List[Evidence]:
+    def _run_check(
+        self, ref: ArtifactRef, constraints: List[Constraint], context: Dict, *, family: str = FAMILY_MATH
+    ) -> List[Evidence]:
         if not constraints:
             return []
         observation = self.executor.execute(CheckCall(artifact=ref, constraints=constraints, context=context))
-        self._checks_executed += 1
+        self._checks_executed[family] += 1
         if observation.cost is not None:
-            self._check_latency_s += observation.cost.latency_s
+            self._check_latency_s[family] += observation.cost.latency_s
         if not observation.ok or observation.output is None:
             message = observation.error.message if observation.error is not None else "no output"
             self._events.append(
                 UnresolvedItem(
                     kind="check_not_executed", artifact_id=ref.artifact_id,
-                    detail=f"CheckCall was not carried out: {message}",
+                    detail=f"CheckCall was not carried out: {message}", family=family,
                 )
             )
             return []
@@ -451,6 +637,8 @@ class MathVerificationRuntime:
         verdict that is no longer live -- a live one is, by the store's
         definition, still about the latest version and its inputs)."""
         collected: List[Evidence] = []
+        if not self.math_checks_enabled:
+            return collected
         for block in self._section_blocks(node_id):
             if block.block_id is None:
                 continue
@@ -490,7 +678,7 @@ class MathVerificationRuntime:
 
     def _check_shared_values(self) -> List[Evidence]:
         provider = self.dependency_provider
-        if provider is None:
+        if provider is None or not self.math_checks_enabled:
             return []
         declared, _ = self._declared_shared_value_obligations()
         wanted: Dict[str, Set[str]] = {}
@@ -511,9 +699,105 @@ class MathVerificationRuntime:
             collected.extend(by_id[c.constraint_id] for c in constraints if c.constraint_id in by_id)
         return collected
 
+    @staticmethod
+    def _obligation_key(obligation: CrossSectionObligation) -> str:
+        # The same id ``DependencyConstraintProvider`` gives the constraint.
+        return f"{obligation.dependency_id}::{obligation.target_section_id}"
+
+    def _reference_obligations(self, target_id: Optional[str] = None) -> List[CrossSectionObligation]:
+        """MATCHED must_reference/must_precede obligations, optionally only
+        those whose matched target is ``target_id``."""
+        if self.dependency_report is None:
+            return []
+        return [
+            o for o in self.dependency_report.cross_section_obligations
+            if o.status == MappingStatus.MATCHED and o.relation in _REFERENCE_RELATIONS
+            and (target_id is None or o.matched_target_section_id == target_id)
+        ]
+
+    def _check_section_dependencies(self, node_id: str) -> List[Evidence]:
+        """Live verdict for every must_reference/must_precede obligation
+        whose target is ``node_id``, through the same provider/executor/
+        checker the controller mode uses. A verdict that is still live (the
+        target and its source are at the versions it was checked against) is
+        not re-checked; one that is not live is."""
+        provider = self.dependency_provider
+        if not self.dependency_checks_enabled or provider is None:
+            return []
+        wanted = {self._obligation_key(o) for o in self._reference_obligations(node_id)}
+        stored = self.store.latest(node_id)
+        if not wanted or stored is None:
+            return []
+        live = {e.constraint_id: e for e in self.store.live_evidence(node_id)}
+        constraints = [c for c in provider(stored.ref) if c.constraint_id in wanted]
+        pending = [c for c in constraints if c.constraint_id not in live]
+        fresh = (
+            self._run_check(stored.ref, pending, provider.context_for(stored.ref), family=FAMILY_DEPENDENCY)
+            if pending else []
+        )
+        by_id = {**live, **{e.constraint_id: e for e in fresh}}
+        return [by_id[c.constraint_id] for c in constraints if c.constraint_id in by_id]
+
+    def _verify_and_repair_dependencies(self, node_id: str, *, repair: bool = True) -> bool:
+        """Check the section's reference/order obligations; route each
+        must_reference FAIL to one target block (``route_reference_failure``)
+        and re-check the latest version, bounded per block by
+        ``max_repair_rounds``. Returns True if a repair changed the
+        section."""
+        if not self.dependency_checks_enabled:
+            return False
+        obligations = {self._obligation_key(o): o for o in self._reference_obligations(node_id)}
+
+        def route_for(item: Evidence) -> Optional[RepairRoute]:
+            obligation = obligations[item.constraint_id]
+            source = self._graph.nodes.get(obligation.matched_source_section_id or "")
+            return route_reference_failure(
+                item, obligation, self.store, source_title=source.title if source is not None else ""
+            )
+
+        changed = False
+        for round_index in range(self._max_repair_rounds + 1):
+            evidence = self._check_section_dependencies(node_id)
+            failing = [e for e in evidence if e.outcome == CheckOutcome.FAIL and e.constraint_id in obligations]
+            if repair and failing and round_index == self._max_repair_rounds:
+                for item in failing:
+                    self._note_if_budget_spent(route_for(item))
+            if not repair or not failing or round_index == self._max_repair_rounds:
+                break
+            attempted = False
+            seen_blocks: Set[str] = set()
+            for item in failing:
+                route = route_for(item)
+                if route is None or route.block_id in seen_blocks:
+                    continue
+                seen_blocks.add(route.block_id)
+                result = self._apply_route(route)
+                attempted |= result != "skipped"
+                changed |= result == "repaired"
+            if not attempted:
+                break
+        return changed
+
     # ------------------------------------------------------------------
     # repair
     # ------------------------------------------------------------------
+
+    def _note_if_budget_spent(self, route: Optional[RepairRoute]) -> None:
+        """A repair loop that ends on its round limit with a FAIL still
+        standing records WHY it stopped -- the same ``repair_budget_
+        exhausted`` event a skipped attempt would. Without it the FAIL is
+        still listed, but nothing says that repair stopped because the budget
+        ran out (as opposed to there being no place to repair)."""
+        if route is None:
+            return
+        if self._repairs_per_block.get((route.family, route.section_id, route.block_id), 0) >= self._max_repair_rounds:
+            self._add_event(
+                UnresolvedItem(
+                    kind="repair_budget_exhausted", artifact_id=route.block_id, constraint_id=route.constraint_id,
+                    detail=f"{self._max_repair_rounds} {route.family} repair round(s) already spent on this block",
+                    family=route.family,
+                )
+            )
 
     def _add_event(self, item: UnresolvedItem) -> None:
         """Append unless an identical event is already recorded (a skipped
@@ -531,24 +815,20 @@ class MathVerificationRuntime:
         The distinction matters to the callers' loops: a FAILED repair is a
         spent attempt, not a reason to stop trying while budget remains, and
         a SKIPPED one is the only reason to stop."""
-        key = (route.section_id, route.block_id)
+        key = (route.family, route.section_id, route.block_id)
         if self._repairs_per_block.get(key, 0) >= self._max_repair_rounds:
-            self._add_event(
-                UnresolvedItem(
-                    kind="repair_budget_exhausted", artifact_id=route.block_id,
-                    detail=f"{self._max_repair_rounds} repair round(s) already spent on this block",
-                )
-            )
+            self._note_if_budget_spent(route)
             return "skipped"
         self._repairs_per_block[key] = self._repairs_per_block.get(key, 0) + 1
-        self._repairs_attempted += 1
+        self._repairs_attempted[route.family] += 1
 
         node = self._graph.nodes.get(route.section_id)
         if node is None:
             return "failed"
         previous_status, previous_content = node.status, node.content
         self._log(
-            f"math repair ({route.direction}): section '{route.section_id}' block '{route.block_id}' -- {route.reason}"
+            f"{route.family} repair ({route.direction}): section '{route.section_id}' block '{route.block_id}' "
+            f"-- {route.reason}"
         )
         try:
             output = self._text_agent.regenerate_blocks(
@@ -572,12 +852,13 @@ class MathVerificationRuntime:
             self._add_event(
                 UnresolvedItem(
                     kind="repair_not_carried_out", artifact_id=route.block_id,
-                    constraint_id=None, detail=f"{route.direction} repair failed: {failure}",
+                    constraint_id=route.constraint_id, detail=f"{route.direction} repair failed: {failure}",
+                    family=route.family,
                 )
             )
             return "failed"
 
-        self._repairs_succeeded += 1
+        self._repairs_succeeded[route.family] += 1
         if route.direction == "upstream":
             self._repairs_upstream += 1
         self.sync_section(route.section_id, new_section_version=True)
@@ -597,6 +878,7 @@ class MathVerificationRuntime:
                 UnresolvedItem(
                     kind="repair_not_carried_out", artifact_id=changed_section,
                     detail="dependents drafted from the old content could not all be redrafted",
+                    family=FAMILY_ALL,
                 )
             )
         for dependent in redrafted:
@@ -608,14 +890,34 @@ class MathVerificationRuntime:
     # ------------------------------------------------------------------
 
     def verify_and_repair_section(self, node_id: str, *, _mirrored: bool = False) -> bool:
-        """Local check right after drafting. Returns True if a repair
-        changed the section."""
+        """Local check right after drafting: the section's declared
+        calculations (math family), then its must_reference/must_precede
+        obligations (dependency family). Either family's repair regenerates
+        a block, which can undo the other's work (a math patch can drop a
+        citation; a citation patch rewrites a block that may hold a claim),
+        so after a dependency repair the math check runs again, and after
+        that math pass changed something the dependency check runs again --
+        bounded by two extra passes and by each family's per-block budget.
+        Returns True if a repair changed the section."""
         if not _mirrored and not self.sync_section(node_id, new_section_version=True):
             return False
+        changed = self._verify_and_repair_math(node_id)
+        for _ in range(2):
+            if not self._verify_and_repair_dependencies(node_id):
+                break
+            changed = True
+            if not self._verify_and_repair_math(node_id):
+                break
+        return changed
+
+    def _verify_and_repair_math(self, node_id: str) -> bool:
         changed = False
         for round_index in range(self._max_repair_rounds + 1):
             evidence = self._check_section_math(node_id)
             failing = [e for e in evidence if e.outcome == CheckOutcome.FAIL]
+            if failing and round_index == self._max_repair_rounds:
+                for item in failing:
+                    self._note_if_budget_spent(route_failure(item, self.store, self._block_section))
             if not failing or round_index == self._max_repair_rounds:
                 break
             seen_blocks: Set[str] = set()
@@ -639,7 +941,7 @@ class MathVerificationRuntime:
         self._events.append(
             UnresolvedItem(
                 kind="check_not_executed", artifact_id=label,
-                detail=f"internal error in '{label}': {type(exc).__name__}: {exc}",
+                detail=f"internal error in '{label}': {type(exc).__name__}: {exc}", family=FAMILY_ALL,
             )
         )
 
@@ -660,6 +962,9 @@ class MathVerificationRuntime:
                 if e.outcome == CheckOutcome.FAIL
                 or (e.outcome == CheckOutcome.UNKNOWN and any(f.role == "source_ambiguity" for f in e.findings))
             ]
+            if repair and actionable and round_index == self._max_repair_rounds:
+                for item in actionable:
+                    self._note_if_budget_spent(route_failure(item, self.store, self._block_section))
             if not repair or not actionable or round_index == self._max_repair_rounds:
                 break
             attempted = False
@@ -676,10 +981,28 @@ class MathVerificationRuntime:
             if not attempted:
                 break
 
+        # Dependency family, document-wide. Needed here and not only in the
+        # local phase: a forward reference's source did not exist when its
+        # target was drafted (the verdict was UNKNOWN/missing source, and
+        # stops being live the moment the source is stored), and an upstream
+        # repair above gives a source a new version, which un-lives every
+        # verdict bound to the old one. Only sections with a reference/order
+        # obligation are visited; a citation repair also re-runs that
+        # section's math (``verify_and_repair_section``).
+        targets = sorted({o.matched_target_section_id for o in self._reference_obligations() if o.matched_target_section_id})
+        for target_id in targets:
+            if self.store.latest(target_id) is None:
+                continue
+            if repair:
+                self.verify_and_repair_section(target_id, _mirrored=True)
+            else:
+                self._check_section_dependencies(target_id)
+
         # Closing sweep: any latest version still without a live verdict.
         for node in self._graph.nodes.values():
             if node.type in (NodeType.SECTION, NodeType.SUBSECTION) and self.store.latest(node.id) is not None:
                 self._check_section_math(node.id)
+                self._check_section_dependencies(node.id)
         self._check_shared_values()
         return self.summary()
 
@@ -688,13 +1011,18 @@ class MathVerificationRuntime:
     # ------------------------------------------------------------------
 
     def summary(self) -> MathVerificationSummary:
-        """Built only from LIVE verdicts about the LATEST versions."""
+        """Built only from LIVE verdicts about the LATEST versions. With the
+        math family off this is an empty ``enabled=False`` record -- no
+        counts that would read as a (failed) result."""
+        if not self.math_checks_enabled:
+            return MathVerificationSummary(enabled=False)
         out = MathVerificationSummary(
-            repairs_attempted=self._repairs_attempted,
-            repairs_succeeded=self._repairs_succeeded,
+            enabled=self.math_checks_enabled,
+            repairs_attempted=self._repairs_attempted[FAMILY_MATH],
+            repairs_succeeded=self._repairs_succeeded[FAMILY_MATH],
             repairs_routed_upstream=self._repairs_upstream,
-            checks_executed=self._checks_executed,
-            check_latency_s_total=self._check_latency_s,
+            checks_executed=self._checks_executed[FAMILY_MATH],
+            check_latency_s_total=self._check_latency_s[FAMILY_MATH],
             declaration_conflicts=dict(self.resolver.conflicts),
         )
         # History vs. state. ``_events`` is a log of things that went wrong
@@ -707,8 +1035,9 @@ class MathVerificationRuntime:
         # sticky on purpose: a step that did not run may have hidden
         # anything, and the summary must not read as verified over it.
         unresolved: List[UnresolvedItem] = []
-        sticky_events = [e for e in self._events if e.kind not in _STATE_BOUND_EVENT_KINDS]
-        state_bound_events = [e for e in self._events if e.kind in _STATE_BOUND_EVENT_KINDS]
+        events = [e for e in self._events if e.family in (FAMILY_MATH, FAMILY_ALL)]
+        sticky_events = [e for e in events if e.kind not in _STATE_BOUND_EVENT_KINDS]
+        state_bound_events = [e for e in events if e.kind in _STATE_BOUND_EVENT_KINDS]
         unresolved.extend(sticky_events)
         not_pass_artifacts: Set[str] = set()
 
@@ -808,14 +1137,129 @@ class MathVerificationRuntime:
         out.verified = not unresolved and decided > 0
         return out
 
-    def write_report(self, project_dir: Path, summary: MathVerificationSummary) -> Path:
-        """``math_verification.json``: the summary plus the full
-        per-check record (every Evidence ever logged with its latency and
-        findings, and the verifier's coverage reports) -- the 'log' half of
-        'observation and log'."""
+    def dependency_summary(self) -> DependencyVerificationSummary:
+        """Fix C / C4-C5. Built only from LIVE verdicts about the LATEST
+        target versions, like ``summary()``. Every obligation of the mapping
+        report is accounted for exactly once across the two summaries:
+        reference/order here, shared-value relations in ``summary()`` (or
+        here as ``shared_value_not_checked`` when the math family is off),
+        unmapped ones of any relation here."""
+        if not self.dependency_checks_enabled:
+            return DependencyVerificationSummary(enabled=False)
+        out = DependencyVerificationSummary(
+            repairs_attempted=self._repairs_attempted[FAMILY_DEPENDENCY],
+            repairs_succeeded=self._repairs_succeeded[FAMILY_DEPENDENCY],
+            checks_executed=self._checks_executed[FAMILY_DEPENDENCY],
+            check_latency_s_total=self._check_latency_s[FAMILY_DEPENDENCY],
+        )
+        events = [e for e in self._events if e.family in (FAMILY_DEPENDENCY, FAMILY_ALL)]
+        unresolved: List[UnresolvedItem] = [e for e in events if e.kind not in _STATE_BOUND_EVENT_KINDS]
+        state_bound_events = [e for e in events if e.kind in _STATE_BOUND_EVENT_KINDS]
+        not_pass: Set[str] = set()
+
+        obligations = self.dependency_report.cross_section_obligations if self.dependency_report is not None else []
+        out.obligations_total = len(obligations)
+        for obligation in obligations:
+            key = self._obligation_key(obligation)
+            target_id = obligation.matched_target_section_id or obligation.target_section_id
+            if obligation.status != MappingStatus.MATCHED:
+                out.unmapped_obligations += 1
+                unresolved.append(
+                    UnresolvedItem(
+                        kind="dependency_unmapped", artifact_id=target_id, constraint_id=key,
+                        detail=(
+                            f"{obligation.relation.value} obligation was not checked: mapping status "
+                            f"{obligation.status.value} ({obligation.reason or 'no reason recorded'})"
+                        ),
+                        family=FAMILY_DEPENDENCY,
+                    )
+                )
+                continue
+            if obligation.relation in _SHARED_VALUE_RELATIONS:
+                if self.math_checks_enabled:
+                    out.shared_value_obligations_in_math_summary += 1
+                else:
+                    unresolved.append(
+                        UnresolvedItem(
+                            kind="shared_value_not_checked", artifact_id=target_id, constraint_id=key,
+                            detail=(
+                                f"{obligation.relation.value} obligation was not checked: the math verifier, "
+                                "which runs this check, is disabled for this run"
+                            ),
+                            family=FAMILY_DEPENDENCY,
+                        )
+                    )
+                continue
+
+            is_reference = obligation.relation == DependencyRelation.MUST_REFERENCE
+            prefix = "reference" if is_reference else "order"
+            setattr(out, f"{prefix}_obligations", getattr(out, f"{prefix}_obligations") + 1)
+            stored = self.store.latest(target_id)
+            item = (
+                next((e for e in self.store.live_evidence(target_id) if e.constraint_id == key), None)
+                if stored is not None else None
+            )
+            if item is not None and item.outcome == CheckOutcome.PASS:
+                setattr(out, f"{prefix}_pass", getattr(out, f"{prefix}_pass") + 1)
+                continue
+            not_pass.add(key)
+            if item is None:
+                setattr(out, f"{prefix}_unknown", getattr(out, f"{prefix}_unknown") + 1)
+                unresolved.append(
+                    UnresolvedItem(
+                        kind="latest_version_unverified", artifact_id=target_id, constraint_id=key,
+                        detail=f"no live {obligation.relation.value} verdict for the latest version of this section",
+                        family=FAMILY_DEPENDENCY,
+                    )
+                )
+            elif item.outcome == CheckOutcome.FAIL:
+                setattr(out, f"{prefix}_fail", getattr(out, f"{prefix}_fail") + 1)
+                detail = item.detail
+                if not is_reference:
+                    detail += (
+                        " Not repaired: the order is the blueprint's section order, which no block patch changes, "
+                        "and this pipeline has no replan step."
+                    )
+                unresolved.append(
+                    UnresolvedItem(
+                        kind=f"{prefix}_fail", artifact_id=target_id, constraint_id=key, detail=detail,
+                        family=FAMILY_DEPENDENCY,
+                    )
+                )
+            else:
+                setattr(out, f"{prefix}_unknown", getattr(out, f"{prefix}_unknown") + 1)
+                unresolved.append(
+                    UnresolvedItem(
+                        kind=f"{prefix}_unknown", artifact_id=target_id, constraint_id=key, detail=item.detail,
+                        family=FAMILY_DEPENDENCY,
+                    )
+                )
+
+        # A repair that failed or ran out of budget is history once its
+        # obligation is PASS; it stays listed only while it is not.
+        unresolved.extend(e for e in state_bound_events if e.constraint_id in not_pass)
+        out.unresolved = unresolved
+        decided = out.reference_pass + out.reference_fail + out.order_pass + out.order_fail
+        out.verified = not unresolved and decided > 0
+        return out
+
+    def write_report(
+        self,
+        project_dir: Path,
+        summary: MathVerificationSummary,
+        dependency_summary: Optional[DependencyVerificationSummary] = None,
+    ) -> Path:
+        """``math_verification.json``: the summaries plus the full
+        per-check record (every Evidence ever logged -- both families -- with
+        its latency and findings, and the verifier's coverage reports) --
+        the 'log' half of 'observation and log'. The file name is kept from
+        B4 for the readers that already parse it."""
         checkpoint = self.store.save_checkpoint()
+        if dependency_summary is None:
+            dependency_summary = self.dependency_summary()
         record = {
             "summary": summary.model_dump(),
+            "dependency_summary": dependency_summary.model_dump(),
             "coverage_reports": [r.model_dump() for r in self.verifier.reports],
             "evidence": [e.model_dump() for e in checkpoint.evidence],
             "tool_calls": [c.model_dump(mode="json") for c in checkpoint.tool_calls],
@@ -828,10 +1272,13 @@ class MathVerificationRuntime:
 
 
 __all__ = [
+    "DependencyVerificationSummary",
     "MathVerificationRuntime",
     "MathVerificationSummary",
     "RedraftDependents",
     "RepairRoute",
     "UnresolvedItem",
+    "choose_citing_block",
     "route_failure",
+    "route_reference_failure",
 ]

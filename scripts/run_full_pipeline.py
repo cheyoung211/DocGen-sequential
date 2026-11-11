@@ -31,7 +31,7 @@ from src.agents.image_agent import ImageAgent
 from src.agents.latex_assembler import DEFAULT_ENABLED_ASSEMBLER_VALIDATORS, LatexAssembler
 from src.agents.latex_compiler import LatexCompiler
 from src.core.dependency_mapping import build_dependency_mapping_report
-from src.core.math_runtime import MathVerificationRuntime, MathVerificationSummary
+from src.core.math_runtime import DependencyVerificationSummary, MathVerificationRuntime, MathVerificationSummary
 from src.dataset.schemas import BenchmarkItem
 from src.evaluation.compile_log_parser import classify_recovery_action, extract_error_locations
 from src.evaluation.event_logger import AttemptTracker, EventLogger
@@ -171,6 +171,8 @@ def _build_run_result(
     assembler_enabled_validators: Optional[Dict[str, bool]] = None,
     math_verifier_enabled: bool = False,
     math_verification_summary: Optional[MathVerificationSummary] = None,
+    dependency_verifier_enabled: bool = False,
+    dependency_verification_summary: Optional[DependencyVerificationSummary] = None,
 ) -> RunResult:
     """Assemble the full evaluation-layer RunResult for one request.
 
@@ -217,6 +219,12 @@ def _build_run_result(
             math_verification_summary=(
                 math_verification_summary.model_dump() if math_verification_summary is not None else None
             ),
+            # Fix C / C4-C5: same rule -- the trigger the pipeline actually
+            # applied, and the summary only when the verifier ran.
+            dependency_verifier_enabled=dependency_verifier_enabled,
+            dependency_verification_summary=(
+                dependency_verification_summary.model_dump() if dependency_verification_summary is not None else None
+            ),
             code_commit=_current_code_commit(),
             git_dirty=_git_is_dirty(),
             text_agent_prompt_hash=_text_agent_prompt_hash(),
@@ -259,6 +267,8 @@ def _write_run_log(
     assembler_enabled_validators: Optional[Dict[str, bool]] = None,
     math_verifier_enabled: bool = False,
     math_verification_summary: Optional[MathVerificationSummary] = None,
+    dependency_verifier_enabled: bool = False,
+    dependency_verification_summary: Optional[DependencyVerificationSummary] = None,
 ) -> None:
     """Persist one request's outcome to ``<project_dir>/run_result.json``.
 
@@ -290,6 +300,8 @@ def _write_run_log(
                 assembler_enabled_validators=assembler_enabled_validators,
                 math_verifier_enabled=math_verifier_enabled,
                 math_verification_summary=math_verification_summary,
+                dependency_verifier_enabled=dependency_verifier_enabled,
+                dependency_verification_summary=dependency_verification_summary,
             )
             project_dir.mkdir(parents=True, exist_ok=True)
             (project_dir / "run_result.json").write_text(
@@ -453,7 +465,8 @@ class DocGenPipeline:
                  seed: Optional[int] = None,
                  math_verification_enabled: bool = True,
                  max_math_repair_rounds: int = 2,
-                 math_time_budget_s: Optional[float] = None):
+                 math_time_budget_s: Optional[float] = None,
+                 dependency_verification_enabled: bool = True):
 
         # 'none' disables image generation entirely for this run: no image
         # model is loaded, and the planner is instructed (and validated) to
@@ -527,6 +540,15 @@ class DocGenPipeline:
         self.math_verification_enabled = math_verification_enabled
         self.max_math_repair_rounds = max_math_repair_rounds
         self.math_time_budget_s = math_time_budget_s
+        # Fix C / C4-C5: the dependency verifier's TRIGGER on this path
+        # (must_reference/must_precede checks + citation repair, reported in
+        # its own summary). Independent of the math trigger: the runtime is
+        # built when either is on, and each family only checks/repairs when
+        # its own flag is. The generation side of Fix C (C2: dependency
+        # context in the prompt, readiness ordering) is not affected by it.
+        # Repairs share max_math_repair_rounds as the per-block bound (one
+        # budget per family, see MathVerificationRuntime).
+        self.dependency_verification_enabled = dependency_verification_enabled
         # The live objects of the most recent run() (document graph, the math
         # runtime when enabled, the benchmark item). Nothing in the pipeline
         # reads this; scripts/run_math_pilot.py uses it to probe what the
@@ -561,9 +583,11 @@ class DocGenPipeline:
         # graph exists). The summary is read at WRITE time, best-effort, so
         # a failure path (content_generation_error, ...) still records what
         # the verifier had established so far rather than nothing.
-        math_state: Dict[str, Any] = {"runtime": None, "summary": None}
+        math_state: Dict[str, Any] = {"runtime": None, "summary": None, "dependency_summary": None}
 
         def _math_summary_for_log() -> Optional[MathVerificationSummary]:
+            if not self.math_verification_enabled:
+                return None
             if math_state["summary"] is not None:
                 return math_state["summary"]
             if math_state["runtime"] is None:
@@ -572,6 +596,19 @@ class DocGenPipeline:
                 return math_state["runtime"].summary()
             except Exception as exc:  # noqa: BLE001 -- instrumentation must not block the outcome record
                 print(f"[Pipeline] Warning: could not summarize math verification: {exc}")
+                return None
+
+        def _dependency_summary_for_log() -> Optional[DependencyVerificationSummary]:
+            if not self.dependency_verification_enabled:
+                return None
+            if math_state["dependency_summary"] is not None:
+                return math_state["dependency_summary"]
+            if math_state["runtime"] is None:
+                return None
+            try:
+                return math_state["runtime"].dependency_summary()
+            except Exception as exc:  # noqa: BLE001 -- instrumentation must not block the outcome record
+                print(f"[Pipeline] Warning: could not summarize dependency verification: {exc}")
                 return None
 
         def _write_log(
@@ -588,6 +625,8 @@ class DocGenPipeline:
                 assembler_enabled_validators=dict(self.assembler.enabled_validators),
                 math_verifier_enabled=self.math_verification_enabled,
                 math_verification_summary=_math_summary_for_log(),
+                dependency_verifier_enabled=self.dependency_verification_enabled,
+                dependency_verification_summary=_dependency_summary_for_log(),
             )
 
         # 1. Initialize Shared Document Graph via Planner
@@ -639,7 +678,7 @@ class DocGenPipeline:
             # dependency mapping reads it). Disabled = no object at all, so
             # every call below is a plain `is not None` check.
             math_runtime: Optional[MathVerificationRuntime] = None
-            if self.math_verification_enabled:
+            if self.math_verification_enabled or self.dependency_verification_enabled:
                 math_runtime = self._build_math_runtime(
                     request_id, graph, benchmark_item,
                     event_logger=event_logger, token_usage_records=token_usage_records,
@@ -762,6 +801,9 @@ class DocGenPipeline:
             math_state["summary"] = self._guarded_math(
                 math_runtime, "finalize", lambda: math_runtime.finalize(), default=None
             )
+            math_state["dependency_summary"] = self._guarded_math(
+                math_runtime, "dependency summary", math_runtime.dependency_summary, default=None
+            )
             self._write_math_report(math_runtime, project_dir, math_state["summary"])
 
         # 3. Integration & Self-Correcting Compilation
@@ -795,6 +837,10 @@ class DocGenPipeline:
                 math_state["summary"] = self._guarded_math(
                     math_runtime, "finalize after compile repair",
                     lambda: math_runtime.finalize(repair=False), default=math_state["summary"],
+                )
+                math_state["dependency_summary"] = self._guarded_math(
+                    math_runtime, "dependency summary after compile repair", math_runtime.dependency_summary,
+                    default=math_state["dependency_summary"],
                 )
                 self._write_math_report(math_runtime, project_dir, math_state["summary"])
 
@@ -851,9 +897,14 @@ class DocGenPipeline:
                 max_repair_rounds=self.max_math_repair_rounds,
                 time_budget_s=self.math_time_budget_s,
                 log=lambda message: print(f"[Pipeline] {message}"),
+                math_checks_enabled=self.math_verification_enabled,
+                dependency_checks_enabled=self.dependency_verification_enabled,
             )
         except Exception as exc:  # noqa: BLE001
-            print(f"[Pipeline] WARNING: math verification could not be set up and is SKIPPED for this run: {exc}")
+            print(
+                "[Pipeline] WARNING: math/dependency verification could not be set up and is SKIPPED for this "
+                f"run: {exc}"
+            )
             return None
 
     @staticmethod
@@ -875,7 +926,9 @@ class DocGenPipeline:
         runtime: MathVerificationRuntime, project_dir: Path, summary: Optional[MathVerificationSummary]
     ) -> None:
         try:
-            runtime.write_report(project_dir, summary if summary is not None else runtime.summary())
+            runtime.write_report(
+                project_dir, summary if summary is not None else runtime.summary(), runtime.dependency_summary()
+            )
         except Exception as exc:  # noqa: BLE001
             print(f"[Pipeline] WARNING: could not write math_verification.json: {exc}")
 
@@ -1091,6 +1144,12 @@ def main():
              "consistency check inside TextAgent.",
     )
     parser.add_argument(
+        "--disable-dependency-verifier", action="store_true",
+        help="Turn off the dependency verifier's TRIGGER for this run (Fix C, ablation): no "
+             "must_reference/must_precede check and no citation repair. The prompt's dependency "
+             "context and the dependency-aware drafting order (C2) stay as they are.",
+    )
+    parser.add_argument(
         "--max-math-repair-rounds", type=int, default=2,
         help="Max math-repair attempts PER BLOCK (default 2). A claim still failing afterwards is "
              "reported unresolved in run_result.json / math_verification.json, never counted as verified.",
@@ -1198,6 +1257,7 @@ def main():
         math_verification_enabled=not args.disable_math_verifier,
         max_math_repair_rounds=args.max_math_repair_rounds,
         math_time_budget_s=args.math_time_budget_s,
+        dependency_verification_enabled=not args.disable_dependency_verifier,
     )
 
     if args.dataset:
