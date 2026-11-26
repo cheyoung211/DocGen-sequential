@@ -194,6 +194,9 @@ class SourceChangeExperimentTest(unittest.TestCase):
             self.assertEqual(unrelated["check_calls_added"], 0)  # not re-checked, not re-billed
             self.assertEqual(result["reverification"]["llm_calls"], 0)  # repair=False never calls the model
             self.assertFalse(result["reverification"]["verified_after"])  # the target now disagrees
+            # the summary only says "unverified"; the re-check itself must have FAILed on the changed value
+            self.assertTrue(result["reverification"]["mismatch_detected"])
+            self.assertTrue(result["reverification"]["obligation_rechecks"])
             # the finished run itself was not touched
             self.assertEqual((Path(tmp) / "run3" / "sections" / "src.blocks.json").read_text(encoding="utf-8"), before)
             self.assertTrue((Path(tmp) / "run3" / "source_change_experiment").is_dir())
@@ -225,6 +228,51 @@ class SourceChangeExperimentTest(unittest.TestCase):
                 self.assertEqual((result["change"]["old"], result["change"]["new"]), (10.0, 11.0))
                 self.assertTrue(result["invalidation"]["old_pass_invalidated"])
                 self.assertTrue(result["unrelated"]["versions_preserved"])
+        finally:
+            run_full_pipeline.build_dependency_mapping_report = original
+
+    def test_injection_skips_a_read_edge_whose_end_has_no_paragraph(self) -> None:
+        # Real pilot 2026-11-26: the first read edge's target held only a
+        # case_study block, and injection gave up instead of trying another pair.
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._run(tmp)
+            tgt = Path(tmp) / "run3" / "sections" / "tgt.blocks.json"
+            data = json.loads(tgt.read_text(encoding="utf-8"))
+            for block in data["blocks"]:
+                block["type"] = "case_study"
+            tgt.write_text(json.dumps(data), encoding="utf-8")
+
+            result = pilot.run_source_change_experiment(pipeline, repair=False, inject="always")
+
+            self.assertTrue(result["exercised"])
+            self.assertTrue(result["injected"])
+            self.assertNotIn("tgt", (result["source"], result["target"]))
+            copy_dir = Path(tmp) / "run3" / "source_change_experiment" / "run3" / "sections"
+            self.assertNotIn("Kpilot", (copy_dir / "tgt.blocks.json").read_text(encoding="utf-8"))  # nothing half-written
+            self.assertTrue(result["invalidation"]["old_pass_invalidated"])
+            self.assertTrue(result["reverification"]["mismatch_detected"])
+
+    def test_a_natural_pair_without_a_live_pass_falls_back_to_injection(self) -> None:
+        # Real pilot 2026-11-26: auto mode took a declared pair with no PASS to
+        # invalidate and ended "not exercised" instead of injecting.
+        report = _consistency_report()
+        original = run_full_pipeline.build_dependency_mapping_report
+        run_full_pipeline.build_dependency_mapping_report = lambda item, graph: report
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                pipeline = self._run(tmp)
+                pipeline.last_run["benchmark_item"] = object()
+                tgt = Path(tmp) / "run3" / "sections" / "tgt.blocks.json"
+                tgt.write_text(tgt.read_text(encoding="utf-8").replace("n = 10", "n = 12"), encoding="utf-8")
+                result = pilot.run_source_change_experiment(pipeline, repair=False, inject="auto")
+                self.assertTrue(result["exercised"])
+                self.assertTrue(result["injected"])
+                self.assertEqual(result["symbol"], "Kpilot")
+                skipped = result["natural_pairs_skipped"]
+                self.assertEqual([s["reason"] for s in skipped], ["no live PASS on the target"])
+                self.assertEqual(skipped[0]["live"], ["fail"])
+                self.assertTrue(result["invalidation"]["old_pass_invalidated"])
+                self.assertTrue(result["reverification"]["mismatch_detected"])
         finally:
             run_full_pipeline.build_dependency_mapping_report = original
 

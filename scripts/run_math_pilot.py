@@ -341,24 +341,42 @@ def _write_output(path: Path, output: TextAgentOutput) -> None:
     path.write_text(output.model_dump_json(indent=2), encoding="utf-8")
 
 
-def _natural_pair(runtime) -> Optional[Tuple[CrossSectionObligation, str]]:
+def _natural_pair(runtime, graph, sections_dir: Path) -> Tuple[Optional[Tuple[CrossSectionObligation, str]], List[Dict[str, Any]]]:
     """A (obligation, symbol) the model's own ``shared_values`` declarations
-    produced, whose target currently holds a live verdict."""
+    produced that the experiment can actually use: the target holds a live
+    PASS (the experiment measures whether an old PASS is invalidated -- an
+    UNKNOWN has nothing to invalidate) and the source states the symbol as
+    an editable ``symbol = number``. The second value lists the declared
+    pairs that were skipped and why, so a fallback to injection is visible.
+
+    The first real pilot (2026-11-26) picked a pair whose verdict was
+    UNKNOWN and whose source value could not be edited, and the whole
+    experiment ended "not exercised" instead of falling back to injection."""
     declared, _ = runtime._declared_shared_value_obligations()  # noqa: SLF001
+    skipped: List[Dict[str, Any]] = []
     for obligation in declared:
         target = obligation.matched_target_section_id or ""
         cid = f"{obligation.dependency_id}::{obligation.target_section_id}"
         live = [e for e in runtime.store.live_evidence(target) if e.constraint_id == cid]
         symbols = runtime.resolver(obligation).get("relevant_symbols") or []
-        if live and symbols:
-            return obligation, symbols[0]
-    return None
+        if not any(e.outcome.value == "pass" for e in live):
+            skipped.append({"obligation": cid, "reason": "no live PASS on the target",
+                            "live": sorted(e.outcome.value for e in live)})
+            continue
+        for symbol in symbols:
+            if _bump_declared_value(runtime, graph, sections_dir, obligation, symbol, dry_run=True) is not None:
+                return (obligation, symbol), skipped
+        skipped.append({"obligation": cid, "reason": "no editable 'symbol = number' in the source",
+                        "symbols": list(symbols)})
+    return None, skipped
 
 
-def _bump_declared_value(runtime, graph, sections_dir: Path, obligation, symbol: str) -> Optional[Dict[str, Any]]:
+def _bump_declared_value(
+    runtime, graph, sections_dir: Path, obligation, symbol: str, *, dry_run: bool = False
+) -> Optional[Dict[str, Any]]:
     """Change the number a source block states for ``symbol`` (value + 1),
     in the copied blocks.json. Returns what was changed, or ``None`` if no
-    editable restatement exists."""
+    editable restatement exists. ``dry_run`` only reports what would change."""
     source_id = obligation.matched_source_section_id
     path = sections_dir / f"{source_id}.blocks.json"
     output = TextAgentOutput.model_validate_json(path.read_text(encoding="utf-8"))
@@ -372,6 +390,8 @@ def _bump_declared_value(runtime, graph, sections_dir: Path, obligation, symbol:
                 continue  # a rendered, anchored number: do not hand-edit it
             old = float(match.group(2))
             new = format_rendered_number(old + 1.0)
+            if dry_run:
+                return {"block": block.block_id, "symbol": symbol, "old": old, "new": float(new)}
             block.content = block.content[: match.start(2)] + new + block.content[match.end(2):]
             _write_output(path, output)
             return {"block": block.block_id, "symbol": symbol, "old": old, "new": float(new)}
@@ -387,35 +407,39 @@ def _inject_pair(runtime, graph, sections_dir: Path, symbol: str = "Kpilot") -> 
     from src.common.schemas import DeclaredSharedValue  # local: only the injected path needs it
 
     drafted = _drafted_sections(graph)
-    edge: Optional[Tuple[str, str]] = None
+
+    def _has_paragraph(section_id: str) -> bool:
+        path = sections_dir / f"{section_id}.blocks.json"
+        output = TextAgentOutput.model_validate_json(path.read_text(encoding="utf-8"))
+        return any(block.type.value == "paragraph" for block in output.blocks)
+
+    # Every (source, target) read edge, then any ordered pair as a fallback;
+    # take the first whose BOTH ends have a paragraph to carry the sentence.
+    # The first real pilot (2026-11-26) only tried the first edge, whose
+    # target had no paragraph, so the experiment did not run at all.
+    candidates: List[Tuple[str, str]] = []
     for target in drafted:
         for entry in graph.nodes[target].spec.get("dependency_versions_used") or []:
             source = str(entry.get("depends_on"))
-            if source in drafted and source != target:
-                edge = (source, target)
-                break
-        if edge:
-            break
-    if edge is None and len(drafted) >= 2:
-        edge = (drafted[0], drafted[1])
+            if source in drafted and source != target and (source, target) not in candidates:
+                candidates.append((source, target))
+    candidates += [(a, b) for i, a in enumerate(drafted) for b in drafted[i + 1:] if (a, b) not in candidates]
+    edge = next((pair for pair in candidates if _has_paragraph(pair[0]) and _has_paragraph(pair[1])), None)
     if edge is None:
         return None
     source_id, target_id = edge
 
-    def _append(section_id: str, role: str, sentence: str) -> bool:
+    def _append(section_id: str, role: str, sentence: str) -> None:
         path = sections_dir / f"{section_id}.blocks.json"
         output = TextAgentOutput.model_validate_json(path.read_text(encoding="utf-8"))
-        for block in reversed(output.blocks):
-            if block.type.value == "paragraph":
-                block.content = block.content + "\n\n" + sentence
-                block.shared_values = list(block.shared_values) + [DeclaredSharedValue(symbol=symbol, role=role)]
-                _write_output(path, output)
-                return True
-        return False
+        block = next(b for b in reversed(output.blocks) if b.type.value == "paragraph")
+        block.content = block.content + "\n\n" + sentence
+        block.shared_values = list(block.shared_values) + [DeclaredSharedValue(symbol=symbol, role=role)]
+        _write_output(path, output)
 
-    if not (_append(source_id, "define", f"For this check let ${symbol} = 10$ hold.")
-            and _append(target_id, "use", f"Here ${symbol} = 10$ is used again.")):
-        return None
+    # both ends were checked above, so neither write can leave the other half-done
+    _append(source_id, "define", f"For this check let ${symbol} = 10$ hold.")
+    _append(target_id, "use", f"Here ${symbol} = 10$ is used again.")
     obligation = CrossSectionObligation(
         dependency_id="pilot_injected", relation=DependencyRelation.MUST_BE_CONSISTENT_WITH,
         description="injected by run_math_pilot.py", source_section_id=source_id, target_section_id=target_id,
@@ -471,7 +495,7 @@ def run_source_change_experiment(pipeline, *, repair: bool = False, inject: str 
                     "shared_value_pass", "shared_value_fail", "shared_value_unknown")
     }
 
-    pair = None if inject == "always" else _natural_pair(runtime)
+    pair, natural_skipped = (None, []) if inject == "always" else _natural_pair(runtime, graph, sections_dir)
     injected = False
     if pair is None and inject != "never":
         pair = _inject_pair(runtime, graph, sections_dir)
@@ -481,7 +505,7 @@ def run_source_change_experiment(pipeline, *, repair: bool = False, inject: str 
     if pair is None:
         return {
             "exercised": False, "reason": "no shared-value pair to act on (none declared by the model, injection off or impossible)",
-            "baseline_reproduces_the_run": reproduced,
+            "baseline_reproduces_the_run": reproduced, "natural_pairs_skipped": natural_skipped,
         }
     obligation, symbol = pair
     source_id = obligation.matched_source_section_id
@@ -500,20 +524,32 @@ def run_source_change_experiment(pipeline, *, repair: bool = False, inject: str 
 
     change = _bump_declared_value(runtime, graph, sections_dir, obligation, symbol)
     if change is None:
-        return {"exercised": False, "reason": f"no editable restatement of {symbol!r} in the source", "injected": injected}
+        return {"exercised": False, "reason": f"no editable restatement of {symbol!r} in the source", "injected": injected,
+                "natural_pairs_skipped": natural_skipped}
     runtime.sync_section(source_id, new_section_version=True)
 
     after_change = _state(runtime, artifacts)
     target_after_change = [v for v in after_change[target_id]["live"] if v[0] == key]
     llm_before = len(usage)
+    evidence_before = len(runtime.store.evidence_history(target_id))
     final = runtime.finalize(repair=repair)
     after_final = _state(runtime, artifacts)
+    # The summary cannot say what the re-check found: with repair=False a
+    # stale-then-rechecked target is reported as latest_version_unverified
+    # and the FAIL lives only in the evidence log (B5 doc section 3). Read it
+    # from there, or the experiment's main claim -- the changed value was
+    # detected -- is not measured at all.
+    rechecks = [
+        e for e in runtime.store.evidence_history(target_id)[evidence_before:]
+        if e.constraint_id == key
+    ]
 
     return {
         "exercised": True,
         "injected": injected,
         "source": source_id, "target": target_id, "obligation": key, "symbol": symbol, "change": change,
         "baseline_reproduces_the_run": reproduced,
+        "natural_pairs_skipped": natural_skipped,
         "invalidation": {
             "target_live_verdicts_before": len(target_before),
             "target_live_verdicts_after_the_source_changed": len(target_after_change),
@@ -534,6 +570,11 @@ def run_source_change_experiment(pipeline, *, repair: bool = False, inject: str 
             "check_calls_added_total": len(runtime.store.log.tool_calls) - calls_before_total,
             "llm_calls": len(usage) - llm_before,
             "verified_after": final.verified,
+            "obligation_rechecks": [
+                {"outcome": e.outcome.value, "checked_version": e.checked_artifact.version, "detail": (e.detail or "")[:300]}
+                for e in rechecks
+            ],
+            "mismatch_detected": any(e.outcome.value == "fail" for e in rechecks),
             "shared_value": {"pass": final.shared_value_pass, "fail": final.shared_value_fail, "unknown": final.shared_value_unknown},
             "unresolved_kinds": dict(Counter(u.kind for u in final.unresolved)),
         },
