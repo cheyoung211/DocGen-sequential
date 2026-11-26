@@ -151,6 +151,10 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
         "claims_by_operation": {}, "shared_value_declarations": {"define": 0, "use": 0},
         "render_passes": 0, "render_accepted": 0, "render_rejected": 0, "render_rejection_reasons": {},
         "render_transform_latency_s": 0.0,
+        # generation fallback (2026-11-26): blocks whose declarations were dropped
+        "blocks_with_dropped_claims": 0, "claims_dropped": 0,
+        # claim-level repairs (2026-11-26): proposals accepted / refused by patch_claim
+        "claim_repair_accepted": 0, "claim_repair_refused": 0,
     }
     operations: Counter = Counter()
     reasons: Counter = Counter()
@@ -168,6 +172,10 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
             declaration["blocks"] += 1
             if block.math_claims:
                 declaration["blocks_with_claims"] += 1
+            dropped = (block.metadata or {}).get("math_claims_dropped")
+            if dropped:
+                declaration["blocks_with_dropped_claims"] += 1
+                declaration["claims_dropped"] += len(dropped.get("claims") or [])
             for claim in block.math_claims:
                 declaration["claims"] += 1
                 operations[claim.operation] += 1
@@ -184,6 +192,12 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
     for path in sorted(sections_dir.glob("*.math_declaration_pass_*.json")) if sections_dir.is_dir() else []:
         record = _read_json(path)
         if record is None:
+            continue
+        phase = record.get("phase")
+        if phase == "generation_claims_dropped":
+            continue  # counted from the final blocks above; not a render attempt
+        if phase == "claim_repair":
+            declaration["claim_repair_accepted" if record.get("rendered") else "claim_repair_refused"] += 1
             continue
         declaration["render_passes"] += 1
         declaration["render_transform_latency_s"] += float(record.get("transform_latency_s") or 0.0)
@@ -631,7 +645,7 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         verification = [r["verification"] for r in runs if r.get("verification")]
 
         def total(key: str) -> int:
-            return sum(d[key] for d in decl)
+            return sum(d.get(key, 0) for d in decl)
 
         def vtotal(key: str) -> int:
             return sum(v.get(key, 0) for v in verification)
@@ -652,6 +666,10 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             "render_passes": passes, "render_rejected": total("render_rejected"),
             "render_rejection_rate": (total("render_rejected") / passes) if passes else None,
             "render_rejection_reasons": dict(reasons),
+            "blocks_with_dropped_claims": total("blocks_with_dropped_claims"),
+            "claims_dropped": total("claims_dropped"),
+            "claim_repair_accepted": total("claim_repair_accepted"),
+            "claim_repair_refused": total("claim_repair_refused"),
             "standalone_literals": literals, "covered_literals": covered,
             "coverage": (covered / literals) if literals else None,
             "digit_runs": sum(r["numbers"]["digit_runs"] for r in runs),
@@ -665,7 +683,8 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                     "claims_declared", "claims_pass", "claims_fail", "claims_unknown",
                     "shared_value_obligations_checked", "shared_value_obligations_without_declarations",
                     "shared_value_pass", "shared_value_fail", "shared_value_unknown",
-                    "repairs_attempted", "repairs_succeeded", "repairs_routed_upstream", "checks_executed",
+                    "repairs_attempted", "repairs_succeeded", "repairs_applied", "repairs_routed_upstream",
+                    "checks_executed", "blocks_with_dropped_claims", "claims_dropped",
                 )
             } if verification else None,
             "verified_runs": sum(1 for v in verification if v.get("verified")),
@@ -673,7 +692,7 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 key: sum((r.get("dependency_verification") or {}).get(key, 0) for r in runs) for key in (
                     "obligations_total", "unmapped_obligations", "reference_obligations", "reference_pass",
                     "reference_fail", "reference_unknown", "order_obligations", "order_pass", "order_fail",
-                    "order_unknown", "repairs_attempted", "repairs_succeeded", "checks_executed",
+                    "order_unknown", "repairs_attempted", "repairs_succeeded", "repairs_applied", "checks_executed",
                 )
             } if any(r.get("dependency_verification") for r in runs) else None,
         }

@@ -28,6 +28,7 @@ from test.test_math_mvp_scenarios import (  # noqa: E402
     _USE_N,
     RecordingLLM,
     _block,
+    _claim_reply,
     _consistency_report,
     _graph,
     _response,
@@ -102,11 +103,12 @@ def _responses(*o1_attempts: float) -> List[str]:
     """Scripted replies in the ORDER THE PIPELINE ASKS for them: ``src``,
     then ``other`` (no dependency, so it is drafted before ``tgt``, which
     waits for ``src``), then ``tgt``. ``other``'s attempts are the totals it
-    states in turn (the first is its draft, the rest are repairs)."""
+    states in turn (the first is its draft, the rest are claim-level repairs)."""
     attempts = o1_attempts or (35,)
     return (
         [_response(_block("s1", "Let $n = 10$ samples.", shared_values=[_DEFINE_N]))]
-        + [_response(_block("o1", _O1, math_claims=[_sum_claim(total)])) for total in attempts]
+        + [_response(_block("o1", _O1, math_claims=[_sum_claim(attempts[0])]))]
+        + [_claim_reply(_sum_claim(total)) for total in attempts[1:]]
         + [_response(_block("t1", "With $n = 10$ we proceed.", shared_values=[_USE_N]))]
     )
 
@@ -155,8 +157,8 @@ class AnalyzeRunTest(unittest.TestCase):
 
     def test_the_spot_check_sheet_lists_claims_with_verdicts_and_a_seeded_sample_of_undeclared_lines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            # the draft and both repairs state the wrong total: it stays FAIL
-            pipeline = _pipeline(tmp, _responses(36, 36, 36), _SECTIONS, _DEPENDENCIES)
+            # the draft and both repairs state a wrong total: it stays FAIL
+            pipeline = _pipeline(tmp, _responses(36, 37, 38), _SECTIONS, _DEPENDENCIES)
             pipeline.run("write it", "run2", iterations=1)
             sheet = pilot.spot_check_sheet(Path(tmp) / "run2", k=2, seed=1)
             self.assertEqual([c["verdict"] for c in sheet["claims"]], ["fail"])  # never fixed -> still FAIL, shown as such

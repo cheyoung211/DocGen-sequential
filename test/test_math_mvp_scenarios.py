@@ -108,6 +108,12 @@ def _block(block_id: str, content: str, block_type: str = "paragraph", **extra: 
     return {"block_id": block_id, "type": block_type, "content": content, **extra}
 
 
+def _claim_reply(claim: Dict[str, Any]) -> str:
+    """A claim-level math repair reply (``TextAgent.repair_claim``, 2026-11-26):
+    the corrected declaration only; the block text is not regenerated."""
+    return json.dumps({"claim": claim})
+
+
 _KINDS = {"paragraph": LayoutBlockKind.PARAGRAPH, "table": LayoutBlockKind.TABLE}
 
 BlockSpec = Union[str, Tuple[str, str]]  # block id, or (block id, "table")
@@ -286,7 +292,7 @@ class WrongTotalAndRatioInTheRealPipelineTest(unittest.TestCase):
                 tmp,
                 [
                     _response(_block("b1", text, math_claims=[ratio(0.5)]), _block("b2", _SUM_TEXT, math_claims=[_sum_claim(35)])),
-                    _response(_block("b1", text, math_claims=[ratio(0.375)])),
+                    _claim_reply(ratio(0.375)),
                 ],
                 {"sec": ["b1", "b2"]},
             )
@@ -336,7 +342,7 @@ class BodyVersusTableTest(unittest.TestCase):
                         _block("p1", "The table below lists three amounts."),
                         _block("t1", _TABLE_TEXT, "table", math_claims=[_sum_claim(36)]),
                     ),
-                    _response(_block("t1", _TABLE_TEXT, "table", math_claims=[_sum_claim(35)])),
+                    _claim_reply(_sum_claim(35)),
                 ],
                 {"sec": ["p1", ("t1", "table")]},
             )
@@ -347,7 +353,7 @@ class BodyVersusTableTest(unittest.TestCase):
             summary = h.runtime.finalize()
 
             self.assertEqual(h.llm.calls, 2)
-            self.assertIn("Block 't1'", h.llm.prompts[1])  # the TABLE block is the one patched
+            self.assertIn("of block 't1'", h.llm.prompts[1])  # the TABLE block is the one patched
             self.assertIn("| Total | 35 |", h.runtime.store.latest("t1").content)
             self.assertEqual(h.runtime.store.latest("p1").ref.version, 1)
             self.assertEqual((summary.claims_pass, summary.claims_fail), (1, 0))
@@ -438,7 +444,7 @@ class InlineCalculationInTheRealPipelineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             h = _Harness(
                 tmp,
-                [_response(_block("b1", text, math_claims=[wrong])), _response(_block("b1", text, math_claims=[_POWER]))],
+                [_response(_block("b1", text, math_claims=[wrong])), _claim_reply(_POWER)],
                 {"sec": ["b1"]},
             )
             first = h.draft("sec")

@@ -36,6 +36,7 @@ from test.test_math_mvp_scenarios import (  # noqa: E402
     _SUM_TEXT,
     _Harness,
     _block,
+    _claim_reply,
     _response,
     _sum_claim,
 )
@@ -418,7 +419,7 @@ class CitationIsNotReuseTest(unittest.TestCase):
                     _response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(36)])),  # wrong: 35
                     _response(_block("t1", _CITED)),
                     _response(_block("o1", "Unrelated.")),
-                    _response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(35)])),
+                    _claim_reply(_sum_claim(35)),
                 ],
                 {"src": ["s1"], "tgt": ["t1"], "other": ["o1"]},
                 _report(_obligation()),
@@ -451,7 +452,11 @@ class CitationIsNotReuseTest(unittest.TestCase):
 
 
 class FamiliesTogetherTest(unittest.TestCase):
-    def test_a_math_repair_that_drops_the_citation_is_caught_and_the_citation_restored(self) -> None:
+    def test_a_claim_level_math_repair_cannot_drop_the_citation(self) -> None:
+        """Before 2026-11-26 a math repair regenerated the whole block and
+        could drop a citation (then caught and restored by the dependency
+        pass). A claim-level repair rewrites only the claim's numbers, so the
+        citation is still there and no dependency repair is needed."""
         cited_sum = "By \\Cref{sec:src}: " + _SUM_TEXT
         with tempfile.TemporaryDirectory() as tmp:
             h = _harness(
@@ -459,18 +464,48 @@ class FamiliesTogetherTest(unittest.TestCase):
                 [
                     _response(_block("s1", _SRC)),
                     _response(_block("t1", cited_sum, math_claims=[_sum_claim(36)])),  # wrong sum, cited
-                    _response(_block("t1", _SUM_TEXT, math_claims=[_sum_claim(35)])),  # fixed sum, citation lost
-                    _response(_block("t1", cited_sum, math_claims=[_sum_claim(35)])),  # citation restored
+                    _claim_reply(_sum_claim(35)),
+                ],
+                {"src": ["s1"], "tgt": ["t1"]},
+                _report(_obligation()),
+            )
+            _draft(h, "src", "tgt")
+            self.assertEqual(h.llm.calls, 3)
+            self.assertIn("\\Cref{sec:src}", _blocks(tmp, "tgt")["t1"]["content"])
+            math, dependency = h.runtime.summary(), h.runtime.dependency_summary()
+            self.assertTrue(math.verified)
+            self.assertTrue(dependency.verified)
+            self.assertEqual((math.repairs_attempted, math.repairs_succeeded), (1, 1))
+            self.assertEqual(dependency.repairs_attempted, 0)
+
+    def test_a_citation_repair_that_breaks_a_calculation_is_caught_and_the_claim_repaired(self) -> None:
+        """The other direction still exists: a citation repair regenerates a
+        block, and the regenerated block may state a wrong calculation. The
+        math pass that follows a dependency repair catches it and repairs it
+        at claim level, keeping the new citation."""
+        cited_sum = "By \\Cref{sec:src}: " + _SUM_TEXT
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _harness(
+                tmp,
+                [
+                    _response(_block("s1", _SRC)),
+                    _response(_block("t1", _SUM_TEXT, math_claims=[_sum_claim(35)])),  # right sum, uncited
+                    _response(_block("t1", cited_sum, math_claims=[_sum_claim(36)])),  # cited, sum now wrong
+                    _claim_reply(_sum_claim(35)),
                 ],
                 {"src": ["s1"], "tgt": ["t1"]},
                 _report(_obligation()),
             )
             _draft(h, "src", "tgt")
             self.assertEqual(h.llm.calls, 4)
-            self.assertTrue(h.runtime.summary().verified)
-            self.assertTrue(h.runtime.dependency_summary().verified)
-            self.assertEqual(h.runtime.summary().repairs_attempted, 1)
-            self.assertEqual(h.runtime.dependency_summary().repairs_attempted, 1)
+            content = _blocks(tmp, "tgt")["t1"]["content"]
+            self.assertIn("\\Cref{sec:src}", content)
+            self.assertIn("add up to 35", content)
+            math, dependency = h.runtime.summary(), h.runtime.dependency_summary()
+            self.assertTrue(math.verified)
+            self.assertTrue(dependency.verified)
+            self.assertEqual((math.repairs_attempted, math.repairs_succeeded), (1, 1))
+            self.assertEqual((dependency.repairs_attempted, dependency.repairs_succeeded), (1, 1))
 
     def test_with_the_dependency_family_off_nothing_is_checked_or_repaired(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -177,7 +177,9 @@ def render_declared_calculations(
     ``MathAnchor``.
 
     All-or-nothing: any error (unknown claim id, operand index out of
-    range, a claim whose result or an operand is never placed in the text,
+    range, a claim whose result or an operand is never placed in the text
+    -- an operand counts as placed when another placeholder renders exactly
+    its text, rule version 3 --
     unsupported operation/arity, a result that does not land as a
     standalone numeric literal, a malformed leftover marker) returns the
     ORIGINAL ``content``/``claims`` plus the full error list, so the block
@@ -200,6 +202,9 @@ def render_declared_calculations(
 
     result_seen = {claim.claim_id: 0 for claim in working}
     operand_seen = {claim.claim_id: [0] * len(claim.operands) for claim in working}
+    #: rendered text of every valid placeholder occurrence -- what a shared
+    #: operand may be anchored to (see below)
+    rendered_texts = set()
     for match in matches:
         claim_id, index_text = match.group(1), match.group(2)
         claim = by_id.get(claim_id)
@@ -213,6 +218,7 @@ def render_declared_calculations(
             continue
         if index_text is None:
             result_seen[claim_id] += 1
+            rendered_texts.add(_rendered_text(claim, None))
         else:
             index = int(index_text)
             if index >= len(claim.operands):
@@ -227,7 +233,18 @@ def render_declared_calculations(
                 )
             else:
                 operand_seen[claim_id][index] += 1
+                rendered_texts.add(_rendered_text(claim, index))
 
+    # Rule version 3 (user decision 2026-11-26, after the real pilot): an
+    # operand need not have its OWN placeholder when another placeholder in
+    # the same content renders exactly the same text -- the model writes
+    # "[[calc:diff#0]] ... grew by [[calc:pct]] percent" and pct's operand 0
+    # is the same 100 that diff#0 shows. The page still cannot show a
+    # different operand than the declared one: the shared position is
+    # anchored for both claims, and verify_declared_anchors re-checks that
+    # the text there equals each claim's own rendering. Only operands are
+    # shared; a result must be placed by its own placeholder.
+    shared_operands: List[tuple] = []  # (claim, index, rendered text)
     for claim in working:
         if result_seen[claim.claim_id] == 0:
             errors.append(
@@ -240,17 +257,23 @@ def render_declared_calculations(
                 )
             )
         for index, count in enumerate(operand_seen[claim.claim_id]):
-            if count == 0:
-                errors.append(
-                    MathDeclarationError(
-                        claim_id=claim.claim_id,
-                        message=(
-                            f"operand {index} is never placed in the text -- write "
-                            f"[[calc:{claim.claim_id}#{index}]] where it is used, so the page cannot "
-                            "show a different operand than the one declared"
-                        ),
-                    )
+            if count:
+                continue
+            text = _rendered_text(claim, index)
+            if text in rendered_texts:
+                shared_operands.append((claim, index, text))
+                continue
+            errors.append(
+                MathDeclarationError(
+                    claim_id=claim.claim_id,
+                    message=(
+                        f"operand {index} is never placed in the text -- write "
+                        f"[[calc:{claim.claim_id}#{index}]] where it is used (or reuse another claim's "
+                        f"placeholder that shows exactly {text}), so the page cannot show a different "
+                        "operand than the one declared"
+                    ),
                 )
+            )
 
     if errors:
         return RenderedCalculations(content=content, claims=[c.model_copy(deep=True) for c in claims], errors=errors)
@@ -295,6 +318,12 @@ def render_declared_calculations(
             claim.result_anchors.append(anchor)
         else:
             claim.operand_anchors[operand_index].append(anchor)
+    for claim, operand_index, text in shared_operands:
+        for _other, _index, start, shown in occurrences:
+            if shown == text:
+                claim.operand_anchors[operand_index].append(
+                    MathAnchor(line=rendered.count("\n", 0, start) + 1, offset=start)
+                )
 
     standalone = {token.start: token for token in find_bare_number_tokens(rendered)}
     anchor_errors: List[MathDeclarationError] = []
@@ -374,6 +403,164 @@ def verify_declared_anchors(content: str, claims: List[DeclaredCalculation]) -> 
     return problems
 
 
+class PatchedBlock(BaseModel):
+    """Result of ``patch_claim``: the new content/claims, or the reasons
+    the patch was refused (``content``/``claims`` are then the inputs)."""
+
+    content: str
+    claims: List[DeclaredCalculation] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
+
+    @property
+    def patched(self) -> bool:
+        return not self.errors
+
+
+def patch_claim(
+    content: str, claims: List[DeclaredCalculation], new_claim: DeclaredCalculation
+) -> PatchedBlock:
+    """Claim-level repair (user decision 2026-11-26): replace ONE already-
+    rendered claim of a block by ``new_claim`` (same ``claim_id``) and
+    rewrite only the numbers at that claim's recorded anchors. Every other
+    character of ``content`` and every other claim stay as they were (their
+    anchors are shifted when a rewritten number changes length).
+
+    Refused, with the reasons, when: the claim id is not declared; the new
+    claim is invalid (operation, arity, finite values); it has a different
+    number of operands than the text places; the block is not consistent
+    with its declarations to begin with; a rewritten position is shared
+    with another claim and its number would change (that would silently
+    change the other claim's displayed number); or the result no longer
+    lands as a standalone number."""
+    refused = lambda reasons: PatchedBlock(  # noqa: E731
+        content=content, claims=[c.model_copy(deep=True) for c in claims], errors=reasons
+    )
+    by_id = {claim.claim_id: claim for claim in claims}
+    old = by_id.get(new_claim.claim_id)
+    if old is None:
+        return refused([f"claim {new_claim.claim_id!r} is not declared in this block"])
+    problems = [e.message for e in _validate_claims([new_claim])]
+    if len(new_claim.operands) != len(old.operands):
+        problems.append(
+            f"keep exactly {len(old.operands)} operand(s): the text places {len(old.operands)} operand position(s) "
+            "for this claim and only the numbers at them are rewritten"
+        )
+    before = verify_declared_anchors(content, claims)
+    if before:
+        problems.append("the block is not consistent with its declarations: " + "; ".join(before))
+    if problems:
+        return refused(problems)
+
+    # offset -> (claim_id, operand index or None) for every OTHER claim
+    others: dict = {}
+    for claim in claims:
+        if claim.claim_id == old.claim_id:
+            continue
+        for anchor in claim.result_anchors:
+            others.setdefault(anchor.offset, []).append((claim.claim_id, None))
+        for index, anchors in enumerate(claim.operand_anchors):
+            for anchor in anchors:
+                others.setdefault(anchor.offset, []).append((claim.claim_id, index))
+
+    edits: dict = {}  # offset -> (old text, new text)
+    groups = [(None, old.result_anchors)] + list(enumerate(old.operand_anchors))
+    for operand_index, anchors in groups:
+        old_text = _rendered_text(old, operand_index)
+        new_text = _rendered_text(new_claim, operand_index)
+        for anchor in anchors:
+            if anchor.offset in edits and edits[anchor.offset][1] != new_text:
+                problems.append(f"two positions of this claim share offset {anchor.offset} with different numbers")
+            edits[anchor.offset] = (old_text, new_text)
+            if new_text != old_text and anchor.offset in others:
+                owners = ", ".join(
+                    f"{cid!r} {'result' if idx is None else f'operand {idx}'}" for cid, idx in others[anchor.offset]
+                )
+                label = "result" if operand_index is None else f"operand {operand_index}"
+                problems.append(
+                    f"the {label} position (showing {old_text}) is also {owners}; changing it to {new_text} would "
+                    "change that claim too -- keep this value"
+                )
+    if problems:
+        return refused(problems)
+
+    ordered = sorted(edits.items())
+    pieces: List[str] = []
+    cursor = 0
+    shifts: List[tuple] = []  # (old offset, delta)
+    for offset, (old_text, new_text) in ordered:
+        pieces.append(content[cursor:offset])
+        pieces.append(new_text)
+        cursor = offset + len(old_text)
+        shifts.append((offset, len(new_text) - len(old_text)))
+    pieces.append(content[cursor:])
+    patched = "".join(pieces)
+
+    def moved(anchor: MathAnchor) -> MathAnchor:
+        delta = sum(d for offset, d in shifts if offset < anchor.offset)
+        return MathAnchor(line=anchor.line, offset=anchor.offset + delta)
+
+    new_claims: List[DeclaredCalculation] = []
+    for claim in claims:
+        source = new_claim if claim.claim_id == old.claim_id else claim
+        copy = source.model_copy(deep=True)
+        copy.result_anchors = [moved(a) for a in claim.result_anchors]
+        copy.operand_anchors = [[moved(a) for a in anchors] for anchors in claim.operand_anchors]
+        new_claims.append(copy)
+    after = verify_declared_anchors(patched, new_claims)
+    if after:
+        return refused(after)
+    return PatchedBlock(content=patched, claims=new_claims, errors=[])
+
+
+class DroppedDeclarations(BaseModel):
+    """Result of ``drop_declarations``. ``content`` has every placeholder
+    replaced by the number its declaration gives; ``errors`` lists the
+    placeholders that name no usable number (then ``content`` is the input)."""
+
+    content: str
+    errors: List[str] = Field(default_factory=list)
+
+    @property
+    def dropped(self) -> bool:
+        return not self.errors
+
+
+def drop_declarations(content: str, claims: List[DeclaredCalculation]) -> DroppedDeclarations:
+    """Generation fallback (user decision 2026-11-26): a block whose
+    declarations still cannot be rendered on the last attempt keeps its
+    text, with each ``[[calc:...]]`` replaced by the number the model
+    declared for it, and loses its ``math_claims``. The numbers are then
+    UNVERIFIED -- the caller records the dropped claims so the report says
+    so. A placeholder naming an undeclared claim, an operand index out of
+    range, or a non-finite value has no number to show, so the block cannot
+    be rescued this way."""
+    by_id = {claim.claim_id: claim for claim in claims}
+    errors: List[str] = []
+
+    def number(match: "re.Match[str]") -> str:
+        claim = by_id.get(match.group(1))
+        if claim is None:
+            errors.append(f"{match.group(0)!r} names a claim that was not declared")
+            return match.group(0)
+        index = None if match.group(2) is None else int(match.group(2))
+        if index is not None and index >= len(claim.operands):
+            errors.append(f"{match.group(0)!r} names operand {index} of a claim with {len(claim.operands)} operand(s)")
+            return match.group(0)
+        value = claim.result if index is None else claim.operands[index]
+        if not math.isfinite(value) or abs(value) >= _MAX_MAGNITUDE:
+            errors.append(f"{match.group(0)!r} has no finite value")
+            return match.group(0)
+        return _rendered_text(claim, index)
+
+    replaced = PLACEHOLDER_PATTERN.sub(number, content)
+    if not errors and _ANY_PLACEHOLDER_MARKER in replaced:
+        position = replaced.index(_ANY_PLACEHOLDER_MARKER)
+        errors.append(f"a malformed '[[calc:' marker remains: {replaced[position:position + 30]!r}")
+    if errors:
+        return DroppedDeclarations(content=content, errors=errors)
+    return DroppedDeclarations(content=replaced, errors=[])
+
+
 #: Bumped whenever rendering/anchoring rules change, so a persisted record is
 #: always attributable to the rules that produced it (same convention as
 #: ``MARKDOWN_EMPHASIS_RULE_VERSION``). 1 = initial B4 rules.
@@ -381,7 +568,11 @@ def verify_declared_anchors(content: str, claims: List[DeclaredCalculation]) -> 
 #: double-backslash row break), at its own math span's closer (backslash-paren,
 #: backslash-bracket, end-of-environment) or at any end-of-environment --
 #: shared_value_registry's terminator whitelist grew.
-MATH_DECLARATION_RULE_VERSION = 2
+#: 3 = after the real pilot (2026-11-26): an operand may be anchored to
+#: another placeholder that renders exactly the same text (shared operand);
+#: ``patch_claim`` (claim-level repair) and ``drop_declarations`` (the
+#: generation fallback that keeps the text and gives up verification) added.
+MATH_DECLARATION_RULE_VERSION = 3
 
 
 def persist_math_declaration_pass(
@@ -420,7 +611,11 @@ def persist_math_declaration_pass(
 
 
 __all__ = [
+    "DroppedDeclarations",
     "MATH_DECLARATION_RULE_VERSION",
+    "PatchedBlock",
+    "drop_declarations",
+    "patch_claim",
     "persist_math_declaration_pass",
     "MathDeclarationError",
     "PLACEHOLDER_PATTERN",

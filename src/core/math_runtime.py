@@ -164,9 +164,16 @@ class RepairRoute(BaseModel):
     #: Which verifier family asked for this repair; each family has its own
     #: per-block repair budget and its own counters.
     family: str = FAMILY_MATH
-    #: The constraint the repair is meant to satisfy (set for the dependency
-    #: family, whose verdict is about a section, not a block).
+    #: The constraint whose non-PASS verdict triggered the repair, and the
+    #: artifact that verdict is about. A repair counts as SUCCEEDED only if
+    #: the next verdict for this constraint on this artifact is PASS (user
+    #: decision 2026-11-26: success = the problem is solved, not "the
+    #: regeneration returned something").
     constraint_id: Optional[str] = None
+    checked_artifact_id: Optional[str] = None
+    #: Set for a declared-calculation FAIL: the claim to repair at claim
+    #: level (``TextAgent.repair_claim``) instead of regenerating the block.
+    claim_id: Optional[str] = None
 
 
 class UnresolvedItem(BaseModel):
@@ -174,7 +181,8 @@ class UnresolvedItem(BaseModel):
     ``math_fail``, ``math_unknown``, ``shared_value_fail``,
     ``shared_value_unknown``, ``shared_value_not_checked``,
     ``repair_not_carried_out``, ``repair_budget_exhausted``,
-    ``check_not_executed``, ``latest_version_unverified`` (math family), and
+    ``check_not_executed``, ``latest_version_unverified``,
+    ``math_claims_dropped`` (math family), and
     ``reference_fail``, ``reference_unknown``, ``order_fail``,
     ``order_unknown``, ``dependency_unmapped`` (dependency family)."""
 
@@ -204,8 +212,17 @@ class MathVerificationSummary(BaseModel):
     shared_value_unknown: int = 0
     uncovered_numeric_literals: int = 0
     blocks_without_declared_claims: int = 0
+    #: blocks whose declarations could not be rendered on the last drafting
+    #: attempt and were dropped so the document could be generated; their
+    #: numbers are unverified (``math_claims_dropped`` in ``unresolved``)
+    blocks_with_dropped_claims: int = 0
+    claims_dropped: int = 0
     repairs_attempted: int = 0
+    #: repairs whose next verdict on the triggering constraint was PASS
     repairs_succeeded: int = 0
+    #: repairs that produced a new version (whatever the next verdict) --
+    #: what ``repairs_succeeded`` counted before 2026-11-26
+    repairs_applied: int = 0
     repairs_routed_upstream: int = 0
     checks_executed: int = 0
     check_latency_s_total: float = 0.0
@@ -245,7 +262,10 @@ class DependencyVerificationSummary(BaseModel):
     order_unknown: int = 0
     shared_value_obligations_in_math_summary: int = 0
     repairs_attempted: int = 0
+    #: repairs whose next verdict on the triggering obligation was PASS
     repairs_succeeded: int = 0
+    #: repairs that produced a new version (whatever the next verdict)
+    repairs_applied: int = 0
     checks_executed: int = 0
     check_latency_s_total: float = 0.0
     unresolved: List[UnresolvedItem] = Field(default_factory=list)
@@ -257,14 +277,15 @@ def _content(store: ArtifactGraphStore, artifact_id: str) -> Optional[str]:
     return stored.content if stored is not None else None
 
 
-def _live_math_fail_block(store: ArtifactGraphStore, section_id: str) -> Optional[str]:
-    """The block of ``section_id`` with a LIVE math FAIL, if any."""
+def _live_math_fail_block(store: ArtifactGraphStore, section_id: str) -> Optional[Tuple[str, str]]:
+    """``(block_id, claim_id)`` of a LIVE math FAIL in ``section_id``, if any."""
     for block in (parse_content_blocks(_content(store, section_id)) or []):
         if block.block_id is None:
             continue
         for evidence in store.live_evidence(block.block_id):
-            if evidence.outcome == CheckOutcome.FAIL and parse_math_constraint_id(evidence.constraint_id):
-                return block.block_id
+            parsed = parse_math_constraint_id(evidence.constraint_id) if evidence.outcome == CheckOutcome.FAIL else None
+            if parsed:
+                return block.block_id, parsed[2]
     return None
 
 
@@ -277,10 +298,11 @@ def route_failure(
     location the router can act on -- the caller lists it unresolved rather
     than guessing a block."""
     feedback = f"[{evidence.constraint_id}] {evidence.detail}"
+    trigger = {"constraint_id": evidence.constraint_id, "checked_artifact_id": evidence.checked_artifact.artifact_id}
 
     parsed = parse_math_constraint_id(evidence.constraint_id)
     if parsed is not None:
-        artifact_id, block_id, _ = parsed
+        artifact_id, block_id, claim_id = parsed
         located = next((f.block_id for f in evidence.findings if f.role == "claim_result"), None)
         block = located or block_id or artifact_id
         section = block_section.get(block)
@@ -293,6 +315,8 @@ def route_failure(
             reason="a declared calculation in this block does not recompute to its stated result",
             feedback=feedback,
             error_code="math_recompute",
+            claim_id=claim_id,
+            **trigger,
         )
 
     target_section = evidence.checked_artifact.artifact_id
@@ -336,11 +360,13 @@ def route_failure(
                 "same value as the section's other statements."
             ),
             error_code="math_source_contradiction",
+            **trigger,
         )
 
     for source_section in sorted({f.artifact_id for f in evidence.findings if f.role == "source_definition"}):
-        failing = _live_math_fail_block(store, source_section)
-        if failing is not None:
+        found = _live_math_fail_block(store, source_section)
+        if found is not None:
+            failing, failing_claim = found
             return RepairRoute(
                 section_id=source_section,
                 block_id=failing,
@@ -351,6 +377,8 @@ def route_failure(
                 ),
                 feedback=f"{feedback} (block {failing!r} of the source fails its own recomputation)",
                 error_code="math_recompute",
+                claim_id=failing_claim,
+                **trigger,
             )
 
     usages = [f for f in evidence.findings if f.role == "target_usage" and f.line is not None]
@@ -370,6 +398,7 @@ def route_failure(
         reason="this block restates a shared value differently from its source section",
         feedback=f"{feedback} Authoritative definition(s): {definitions}.",
         error_code="math_inconsistent_value",
+        **trigger,
     )
 
 
@@ -454,6 +483,7 @@ def route_reference_failure(
         error_code="dependency_missing_reference",
         family=FAMILY_DEPENDENCY,
         constraint_id=evidence.constraint_id,
+        checked_artifact_id=target_section,
     )
 
 
@@ -526,7 +556,11 @@ class MathVerificationRuntime:
         self._coverage_by_section: Dict[str, MathVerificationReport] = {}
         self._events: List[UnresolvedItem] = []
         self._repairs_attempted: Dict[str, int] = {FAMILY_MATH: 0, FAMILY_DEPENDENCY: 0}
-        self._repairs_succeeded: Dict[str, int] = {FAMILY_MATH: 0, FAMILY_DEPENDENCY: 0}
+        self._repairs_applied: Dict[str, int] = {FAMILY_MATH: 0, FAMILY_DEPENDENCY: 0}
+        #: one entry per applied repair: (family, checked artifact, constraint,
+        #: evidence-log length when the repair was applied) -- see
+        #: ``_repairs_succeeded``
+        self._applied_repairs: List[Tuple[str, Optional[str], Optional[str], int]] = []
         self._repairs_upstream = 0
         self._checks_executed: Dict[str, int] = {FAMILY_MATH: 0, FAMILY_DEPENDENCY: 0}
         self._check_latency_s: Dict[str, float] = {FAMILY_MATH: 0.0, FAMILY_DEPENDENCY: 0.0}
@@ -830,17 +864,28 @@ class MathVerificationRuntime:
             f"{route.family} repair ({route.direction}): section '{route.section_id}' block '{route.block_id}' "
             f"-- {route.reason}"
         )
+        # A declared-calculation FAIL is repaired at claim level (user
+        # decision 2026-11-26): only that claim's declaration and the numbers
+        # at its anchors change, never the rest of the block.
+        claim_level = route.error_code == "math_recompute" and route.claim_id is not None
         try:
-            output = self._text_agent.regenerate_blocks(
-                route.section_id, route.block_id, route.feedback, self._graph, self._request_id,
-                output_dir=self._output_dir, event_logger=self._event_logger,
-                usage_sink=self._usage_sink, error_code=route.error_code,
-            )
+            if claim_level:
+                output = self._text_agent.repair_claim(
+                    route.section_id, route.block_id, route.claim_id, route.feedback, self._graph,
+                    self._request_id, output_dir=self._output_dir, event_logger=self._event_logger,
+                    usage_sink=self._usage_sink,
+                )
+            else:
+                output = self._text_agent.regenerate_blocks(
+                    route.section_id, route.block_id, route.feedback, self._graph, self._request_id,
+                    output_dir=self._output_dir, event_logger=self._event_logger,
+                    usage_sink=self._usage_sink, error_code=route.error_code,
+                )
         except Exception as exc:  # noqa: BLE001
             output = None
             failure = f"{type(exc).__name__}: {exc}"
         else:
-            failure = "regenerate_blocks exhausted its attempts"
+            failure = "repair_claim refused every proposed claim" if claim_level else "regenerate_blocks exhausted its attempts"
 
         if output is None:
             # regenerate_blocks marks the node ERROR on exhaustion but
@@ -858,12 +903,34 @@ class MathVerificationRuntime:
             )
             return "failed"
 
-        self._repairs_succeeded[route.family] += 1
+        self._repairs_applied[route.family] += 1
+        self._applied_repairs.append(
+            (route.family, route.checked_artifact_id, route.constraint_id, len(self.store.log.evidence))
+        )
         if route.direction == "upstream":
             self._repairs_upstream += 1
         self.sync_section(route.section_id, new_section_version=True)
         self._redraft_and_reverify_dependents(route.section_id)
         return "repaired"
+
+    def _repairs_succeeded(self, family: str) -> int:
+        """Applied repairs of ``family`` whose NEXT verdict on the
+        triggering constraint (same artifact, first evidence logged after
+        the repair) is PASS. A repair after which that constraint was never
+        decided again, or decided FAIL/UNKNOWN, did not succeed -- even if a
+        later repair of the same constraint did (that one counts itself)."""
+        log = self.store.log.evidence
+        succeeded = 0
+        for repair_family, artifact_id, constraint_id, start in self._applied_repairs:
+            if repair_family != family or artifact_id is None or constraint_id is None:
+                continue
+            following = next(
+                (e for e in log[start:] if e.constraint_id == constraint_id and e.checked_artifact.artifact_id == artifact_id),
+                None,
+            )
+            if following is not None and following.outcome == CheckOutcome.PASS:
+                succeeded += 1
+        return succeeded
 
     def _redraft_and_reverify_dependents(self, changed_section: str) -> None:
         """Sections already drafted from ``changed_section``'s old content
@@ -1019,7 +1086,8 @@ class MathVerificationRuntime:
         out = MathVerificationSummary(
             enabled=self.math_checks_enabled,
             repairs_attempted=self._repairs_attempted[FAMILY_MATH],
-            repairs_succeeded=self._repairs_succeeded[FAMILY_MATH],
+            repairs_succeeded=self._repairs_succeeded(FAMILY_MATH),
+            repairs_applied=self._repairs_applied[FAMILY_MATH],
             repairs_routed_upstream=self._repairs_upstream,
             checks_executed=self._checks_executed[FAMILY_MATH],
             check_latency_s_total=self._check_latency_s[FAMILY_MATH],
@@ -1051,6 +1119,20 @@ class MathVerificationRuntime:
             for block in self._section_blocks(node.id):
                 if block.block_id is None:
                     continue
+                dropped = block.metadata.get("math_claims_dropped") if isinstance(block.metadata, dict) else None
+                if dropped:
+                    out.blocks_with_dropped_claims += 1
+                    out.claims_dropped += len(dropped.get("claims") or [])
+                    unresolved.append(
+                        UnresolvedItem(
+                            kind="math_claims_dropped", artifact_id=block.block_id,
+                            detail=(
+                                "the block's declared calculations could not be rendered on the last drafting "
+                                "attempt and were dropped so the document could be generated; its numbers are "
+                                f"unverified ({dropped.get('reason', '')[:300]})"
+                            ),
+                        )
+                    )
                 stored = self.store.latest(block.block_id)
                 live = {e.constraint_id: e for e in self.store.live_evidence(block.block_id)} if stored else {}
                 for claim in block.math_claims:
@@ -1148,7 +1230,8 @@ class MathVerificationRuntime:
             return DependencyVerificationSummary(enabled=False)
         out = DependencyVerificationSummary(
             repairs_attempted=self._repairs_attempted[FAMILY_DEPENDENCY],
-            repairs_succeeded=self._repairs_succeeded[FAMILY_DEPENDENCY],
+            repairs_succeeded=self._repairs_succeeded(FAMILY_DEPENDENCY),
+            repairs_applied=self._repairs_applied[FAMILY_DEPENDENCY],
             checks_executed=self._checks_executed[FAMILY_DEPENDENCY],
             check_latency_s_total=self._check_latency_s[FAMILY_DEPENDENCY],
         )

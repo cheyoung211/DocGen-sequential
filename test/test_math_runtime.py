@@ -79,6 +79,12 @@ def _sum_claim(result: float) -> Dict[str, Any]:
     return {"claim_id": "tot", "operation": "sum", "operands": [12, 15, 8], "result": result}
 
 
+def _claim_fix(result: float, **changes: Any) -> str:
+    """A claim-level repair reply (``TextAgent.repair_claim``): the corrected
+    declaration only, never block text."""
+    return json.dumps({"claim": {**_sum_claim(result), **changes}})
+
+
 def _graph(sections: Dict[str, List[str]], dependencies: Optional[Dict[str, List[str]]] = None) -> DocumentGraph:
     layouts = [
         SectionLayout(
@@ -182,7 +188,7 @@ class LocalCheckAndRepairTest(unittest.TestCase):
                 tmp,
                 [
                     _response(_block("b1", _SUM_CONTENT, math_claims=[_sum_claim(36)])),
-                    _response(_block("b1", _SUM_CONTENT, math_claims=[_sum_claim(35)])),
+                    _claim_fix(35),
                 ],
                 {"sec": ["b1"]},
             )
@@ -198,16 +204,20 @@ class LocalCheckAndRepairTest(unittest.TestCase):
             self.assertEqual(h.graph.nodes["sec"].status, NodeStatus.DRAFTED)
             self.assertEqual(h.runtime.store.latest("b1").ref.version, 2)
             self.assertIn("35", h.runtime.store.latest("b1").content)
+            # claim-level: only the number at the claim's result anchor changed
+            persisted = json.loads((Path(tmp) / "req" / "sections" / "sec.blocks.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["blocks"][0]["content"], "The parts 12 + 15 + 8 add up to 35 in total.")
             summary = h.runtime.finalize()
             self.assertEqual((summary.claims_declared, summary.claims_pass, summary.claims_fail), (1, 1, 0))
-            self.assertEqual((summary.repairs_attempted, summary.repairs_succeeded), (1, 1))
+            self.assertEqual((summary.repairs_attempted, summary.repairs_applied, summary.repairs_succeeded), (1, 1, 1))
             self.assertTrue(summary.verified)
             self.assertEqual(summary.unresolved, [])
 
     def test_a_claim_the_model_never_fixes_is_reported_unresolved_not_verified(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             wrong = _response(_block("b1", _SUM_CONTENT, math_claims=[_sum_claim(36)]))
-            h = _Harness(tmp, [wrong, wrong, wrong], {"sec": ["b1"]})
+            # each repair is accepted (a different claim) but still does not recompute
+            h = _Harness(tmp, [wrong, _claim_fix(37), _claim_fix(38)], {"sec": ["b1"]})
             h.draft("sec")
 
             h.runtime.verify_and_repair_section("sec")
@@ -215,6 +225,8 @@ class LocalCheckAndRepairTest(unittest.TestCase):
 
             self.assertEqual(h.llm.calls, 3)  # 1 draft + exactly max_repair_rounds=2 repairs
             self.assertEqual(summary.claims_fail, 1)
+            # applied twice, solved never: "succeeded" means the problem went away
+            self.assertEqual((summary.repairs_attempted, summary.repairs_applied, summary.repairs_succeeded), (2, 2, 0))
             self.assertFalse(summary.verified)
             kinds = {item.kind for item in summary.unresolved}
             self.assertIn("math_fail", kinds)
@@ -248,7 +260,7 @@ class LocalCheckAndRepairTest(unittest.TestCase):
         the run unverified."""
         with tempfile.TemporaryDirectory() as tmp:
             wrong = _response(_block("b1", _SUM_CONTENT, math_claims=[_sum_claim(36)]))
-            fixed = _response(_block("b1", _SUM_CONTENT, math_claims=[_sum_claim(35)]))
+            fixed = _claim_fix(35)
             h = _Harness(tmp, [wrong, "junk", "junk", fixed], {"sec": ["b1"]})
             h.draft("sec")
 
@@ -256,7 +268,7 @@ class LocalCheckAndRepairTest(unittest.TestCase):
             summary = h.runtime.finalize()
 
             self.assertEqual(h.llm.calls, 4)
-            self.assertEqual((summary.repairs_attempted, summary.repairs_succeeded), (2, 1))
+            self.assertEqual((summary.repairs_attempted, summary.repairs_applied, summary.repairs_succeeded), (2, 1, 1))
             self.assertEqual(summary.claims_pass, 1)
             self.assertEqual(summary.unresolved, [])
             self.assertTrue(summary.verified)
@@ -283,7 +295,7 @@ class LocalCheckAndRepairTest(unittest.TestCase):
                         _block("b1", other, math_claims=[q]),
                         _block("b2", _SUM_CONTENT, math_claims=[_sum_claim(36)]),
                     ),
-                    _response(_block("b2", _SUM_CONTENT, math_claims=[_sum_claim(35)])),
+                    _claim_fix(35),
                 ],
                 {"sec": ["b1", "b2"]},
             )
@@ -480,7 +492,7 @@ class SharedValueFinalConsistencyTest(unittest.TestCase):
                 [
                     _response(_block("s1", src_text, shared_values=[define], math_claims=[_sum_claim(36)])),
                     _response(_block("t1", "With $n = 12$ we proceed.", shared_values=[use])),
-                    _response(_block("s1", src_text, shared_values=[define], math_claims=[_sum_claim(35)])),
+                    _claim_fix(35),
                     _response(_block("t1", "With $n = 10$ we proceed.", shared_values=[use])),
                 ],
                 {"src": ["s1"], "tgt": ["t1"]}, {"tgt": ["src"]}, _consistency_report(), record_snapshots=True,
@@ -495,8 +507,8 @@ class SharedValueFinalConsistencyTest(unittest.TestCase):
 
             summary = h.runtime.finalize()
 
-            self.assertIn("Block 's1'", h.llm.prompts[2])  # source repaired FIRST
-            self.assertNotIn("Block 't1'", h.llm.prompts[2])
+            self.assertIn("of block 's1'", h.llm.prompts[2])  # source repaired FIRST (claim level)
+            self.assertNotIn("block 't1'", h.llm.prompts[2])
             self.assertEqual(summary.repairs_routed_upstream, 1)
             # 2 drafts + source block repair + the dependent's redraft (the target DID record a
             # snapshot of the source, so the legacy stale-dependent logic redrafts it).
@@ -606,7 +618,7 @@ class PipelineRunTest(unittest.TestCase):
             llm = RecordingLLM(
                 [
                     _response(_block("b1", _SUM_CONTENT, math_claims=[_sum_claim(36)])),
-                    _response(_block("b1", _SUM_CONTENT, math_claims=[_sum_claim(35)])),
+                    _claim_fix(35),
                 ]
             )
             pipeline, assembler = self._pipeline(tmp, llm)

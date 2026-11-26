@@ -25,12 +25,18 @@ from src.agents.latex_assembler import (
 )
 from src.common.schemas import (
     ContentBlock,
+    DeclaredCalculation,
     SemanticBlockType,
     TextAgentOutput,
     ToolResponse,
 )
 from src.common.state import DocumentGraph, LayoutBlock, LayoutBlockKind, NodeStatus, SectionLayout
 from src.core.math_declarations import (
+    MathDeclarationError,
+    RenderedCalculations,
+    format_rendered_number,
+    drop_declarations,
+    patch_claim,
     persist_math_declaration_pass,
     render_declared_calculations,
     unrendered_placeholders,
@@ -476,6 +482,13 @@ For Markdown pipe tables:
   Example: math_claims [{"claim_id": "tot", "operation": "sum", "operands":
   [12, 15, 8], "result": 35}] and content "The parts $[[calc:tot#0]] +
   [[calc:tot#1]] + [[calc:tot#2]]$ add up to $[[calc:tot]]$."
+- When two claims use the same number, one placeholder may serve both: an
+  operand needs no placeholder of its own if another placeholder in the
+  block shows exactly that number. Example: claims "diff" (difference of
+  [120, 100] = 20) and "g" (percentage_change of [100, 120] = 20) with
+  content "Revenue rose from [[calc:diff#1]] to [[calc:diff#0]], an increase
+  of [[calc:diff]], or [[calc:g]] percent." Each RESULT still needs its own
+  placeholder.
 - The number after a result placeholder must end at a space, punctuation, a
   closing math delimiter (`$`, `\)`, `\]`, `\end{...}`), or the end of a table
   cell. In a Markdown pipe table write the cell as `| [[calc:tot]] |`. Never put
@@ -527,6 +540,14 @@ do not call or request unlisted tools.
 `math_claims` and `shared_values` are optional; omit them (or use []) when a
 block declares nothing.
 """
+
+#: Claim-level math repair (``TextAgent.repair_claim``): the model returns one
+#: corrected declaration, never text.
+CLAIM_REPAIR_SYSTEM_PROMPT = (
+    "You correct one declared calculation of a document block. You never rewrite the block's text; the system "
+    "rewrites only the numbers at the calculation's positions from your corrected declaration. Answer with one "
+    "JSON object only."
+)
 # SYSTEM_PROMPT = r"""
 # You are a senior technical writer for a blueprint-driven LaTeX document system.
 # Generate semantic content blocks for exactly the layout blocks supplied in the
@@ -773,6 +794,11 @@ class TextAgent:
             max_attempts=max_attempts,
             tracker=tracker,
             usage_sink=usage_sink,
+            # a first draft may give up unrenderable declarations on its last
+            # attempt instead of aborting the document; a repair call
+            # (regenerate_blocks) may not -- dropping the claim a math repair
+            # was asked to fix would make the failure disappear unrepaired
+            allow_claim_drop=True,
         )
 
     def regenerate_blocks(
@@ -859,6 +885,161 @@ class TextAgent:
             initial_used_tools=persisted.used_tools,
         )
 
+    def repair_claim(
+        self,
+        node_id: str,
+        block_id: str,
+        claim_id: str,
+        feedback: str,
+        graph: DocumentGraph,
+        request_id: str,
+        output_dir: str = "outputs/generations",
+        max_attempts: int = 2,
+        event_logger: Optional[EventLogger] = None,
+        usage_sink: Optional[list] = None,
+        outer_iteration: Optional[int] = None,
+    ) -> Optional[TextAgentOutput]:
+        """Claim-level repair of one declared calculation (user decision
+        2026-11-26). The real pilot showed why a block regeneration is the
+        wrong tool for a recompute FAIL: the model had declared
+        ``percentage([100, 110]) = 10`` for a correct "10 percent" growth
+        rate (the operation, not the text, was wrong); two regenerations
+        kept the wrong operation and each time rewrote the whole block,
+        losing two PASS claims and the word "percent".
+
+        Here the model is shown the block and the failing claim and returns
+        ONLY a corrected claim (same id, same number of operands);
+        ``patch_claim`` rewrites the numbers at that claim's anchors and
+        nothing else, refusing a change that would alter another claim's
+        displayed number. Returns the saved output, or ``None`` when every
+        attempt was refused (nothing on disk or in the graph changes then).
+        """
+        node = graph.nodes.get(node_id)
+        if node is None:
+            raise ValueError(f"Node '{node_id}' not found in graph.")
+        sections_dir = Path(output_dir) / request_id / "sections"
+        persisted = self._read_persisted_output(sections_dir, node_id)
+        block = next((b for b in persisted.blocks if b.block_id == block_id), None)
+        if block is None:
+            raise ValueError(f"Block '{block_id}' has no persisted content for section '{node_id}'.")
+        claim = next((c for c in block.math_claims if c.claim_id == claim_id), None)
+        if claim is None:
+            raise ValueError(f"Block '{block_id}' declares no claim '{claim_id}'.")
+
+        tracker = AttemptTracker(
+            event_logger,
+            stage="text_agent",
+            verifier="math_verifier",
+            recovery_action="claim_repair",
+            artifact_id=node_id,
+            section_id=node_id,
+            block_id=block_id,
+            producer_model=self.llm.model_name,
+            outer_iteration=outer_iteration,
+        )
+        user_prompt = self._claim_repair_prompt(block, claim, feedback)
+        last_error: Optional[str] = None
+        for attempt in range(1, max_attempts + 1):
+            raw_response: Optional[str] = None
+            try:
+                raw_response = self.llm.generate(
+                    system_prompt=CLAIM_REPAIR_SYSTEM_PROMPT,
+                    user_prompt=user_prompt + (
+                        f"\n\nYour previous answer was refused: {last_error}\nFix that and answer again."
+                        if last_error else ""
+                    ),
+                    temperature=0.3,
+                    max_new_tokens=1024,
+                    usage_sink=usage_sink,
+                )
+                data = json.loads(self.llm.extract_json_block(raw_response))
+                proposed = DeclaredCalculation.model_validate(data.get("claim") if isinstance(data, dict) else None)
+                if proposed.claim_id != claim_id:
+                    raise ValueError(f"the claim_id must stay {claim_id!r}, got {proposed.claim_id!r}")
+                anchors = {"result_anchors", "operand_anchors"}
+                if proposed.model_dump(exclude=anchors) == claim.model_dump(exclude=anchors):
+                    raise ValueError(
+                        "the proposed claim is identical to the one that failed; change the operation, operands "
+                        "or result so that it recomputes"
+                    )
+                start = time.perf_counter()
+                patched = patch_claim(block.content, block.math_claims, proposed)
+                latency_s = time.perf_counter() - start
+                persist_math_declaration_pass(
+                    sections_dir,
+                    node_id,
+                    phase="claim_repair",
+                    block_id=block_id,
+                    original_content=block.content,
+                    result=RenderedCalculations(
+                        content=patched.content, claims=patched.claims,
+                        errors=[MathDeclarationError(claim_id=claim_id, message=m) for m in patched.errors],
+                    ),
+                    latency_s=latency_s,
+                )
+                if not patched.patched:
+                    raise ValueError("; ".join(patched.errors))
+            except Exception as exc:  # noqa: BLE001 -- every refusal is fed back to the next attempt
+                last_error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, ValueError) else str(exc)
+                tracker.record_failure(attempt, "math_claim", last_error)
+                self._persist_failed_attempt(
+                    sections_dir, node_id, attempt=attempt, error_message=f"claim repair: {last_error}",
+                    failing_blocks=[block], raw_response=raw_response,
+                )
+                print(f"[TextAgent] Claim repair attempt {attempt}/{max_attempts} for '{block_id}/{claim_id}' refused: {last_error}")
+                continue
+
+            self._snapshot_before_overwrite(sections_dir, node_id)
+            repaired = block.model_copy(update={"content": patched.content, "math_claims": patched.claims})
+            output = persisted.model_copy(
+                update={"blocks": [repaired if b.block_id == block_id else b for b in persisted.blocks]}
+            )
+            self._write_semantic_artifacts(sections_dir, node_id, output)
+            graph.update_node_status(
+                node_id, NodeStatus.DRAFTED, content=self._render_draft_with_anchors(list(output.blocks))
+            )
+            tracker.record_success(attempt, resulting_artifact_id=f"{node_id}.blocks.json")
+            print(f"[TextAgent] Repaired claim '{claim_id}' of block '{block_id}' in section: {node_id}")
+            return output
+
+        tracker.record_exhausted()
+        return None
+
+    @staticmethod
+    def _claim_repair_prompt(block: ContentBlock, claim: DeclaredCalculation, feedback: str) -> str:
+        def where(anchor_offset: int, text: str) -> str:
+            left = block.content[max(0, anchor_offset - 60):anchor_offset]
+            right = block.content[anchor_offset + len(text):anchor_offset + len(text) + 30]
+            return f"...{left}<<{text}>>{right}..."
+
+        positions = []
+        result_text = format_rendered_number(claim.result, claim.decimals)
+        for anchor in claim.result_anchors:
+            positions.append(f"- result: {where(anchor.offset, result_text)}")
+        for index, anchors in enumerate(claim.operand_anchors):
+            operand_text = format_rendered_number(claim.operands[index])
+            for anchor in anchors:
+                positions.append(f"- operand {index}: {where(anchor.offset, operand_text)}")
+        shown = claim.model_dump(exclude={"result_anchors", "operand_anchors"})
+        return (
+            f"A verifier recomputed one declared calculation of block '{block.block_id}' and it does not match.\n\n"
+            f"Verifier: {feedback}\n\n"
+            f"Declared claim: {json.dumps(shown)}\n\n"
+            "Where its numbers appear in the block (marked <<...>>):\n" + "\n".join(positions) + "\n\n"
+            f"Full block text:\n{block.content}\n\n"
+            "Operations: `sum`, `mean`, `product`; `difference` is the first operand minus all the others; "
+            "`ratio` is a/b; `percentage` is a/b*100; `percentage_change` is (new-old)/old*100 with operands "
+            "[old, new]; `power` has operands [base, exponent].\n\n"
+            "Return ONLY a JSON object {\"claim\": {\"claim_id\": \"" + claim.claim_id + "\", \"operation\": ..., "
+            "\"operands\": [...], \"result\": ..., \"decimals\": optional}} with the same claim_id and exactly "
+            f"{len(claim.operands)} operand(s). Only the numbers at the marked positions are rewritten from your "
+            "claim; every other character of the text stays. Decide what is wrong: if the text describes a "
+            "different calculation than the declared operation (for example a growth rate is percentage_change, "
+            "not percentage), change the operation and keep the result the text needs; if the arithmetic was "
+            "wrong, correct the result. A number marked as an operand that another calculation also shows must "
+            "keep its value."
+        )
+
     def _run_generation_loop(
         self,
         node: Any,
@@ -874,6 +1055,7 @@ class TextAgent:
         tracker: AttemptTracker,
         usage_sink: Optional[list],
         initial_used_tools: Optional[List[ToolResponse]] = None,
+        allow_claim_drop: bool = False,
     ) -> Optional[TextAgentOutput]:
         """Shared attempt loop behind both ``process_node`` (fresh section
         draft, every block starts pending) and ``regenerate_blocks`` (an
@@ -909,7 +1091,8 @@ class TextAgent:
                 )
                 data = json.loads(self.llm.extract_json_block(raw_response))
                 new_blocks = self._validate_blocks_against_layout(
-                    data.get("content_blocks"), pending_layout_blocks, sections_dir, node_id
+                    data.get("content_blocks"), pending_layout_blocks, sections_dir, node_id,
+                    drop_unrenderable_claims=allow_claim_drop and attempt == max_attempts,
                 )
                 used_tools.extend(self._execute_tools(data.get("tool_requests", [])))
                 for block in new_blocks:
@@ -1377,8 +1560,19 @@ rather than guessing its content):
         layout_blocks: List[LayoutBlock],
         sections_dir: Path,
         node_id: str,
+        drop_unrenderable_claims: bool = False,
     ) -> List[ContentBlock]:
         """Validate one attempt's blocks against the requested layout blocks.
+
+        ``drop_unrenderable_claims`` (the last attempt of a first draft --
+        user decision 2026-11-26 after the real pilot, where 4 of 16 runs
+        never finished because the model kept breaking the placeholder
+        rules): a block whose ``math_claims`` still cannot be rendered keeps
+        its text with each placeholder replaced by the declared number
+        (``drop_declarations``), loses its claims, and records them in
+        ``metadata["math_claims_dropped"]``. Its numbers are UNVERIFIED and
+        the math summary lists the block as ``math_claims_dropped``; other
+        errors of the block are not excused.
 
         ``layout_blocks`` may be the whole section or a narrowed pending
         subset (see ``process_node``'s progressive narrowing) -- either way,
@@ -1480,21 +1674,49 @@ rather than guessing its content):
             if result.rendered:
                 content_block.content = result.content
                 content_block.math_claims = result.claims
-            else:
-                # ONE error per block, all reasons joined: the retry prompt
-                # keeps a single error per block id (the last one wins in
-                # ``_run_generation_loop``'s ``block_errors`` dict), so
-                # several separate errors would show the model only the
-                # last reason and hide the rest.
-                render_errors[layout_block.id] = SemanticBlockError(
-                    "math_claim",
-                    layout_block.id,
-                    f"Block '{layout_block.id}' math_claims could not be rendered: "
-                    + "; ".join(
-                        (f"claim '{error.claim_id}': " if error.claim_id else "") + error.message
-                        for error in result.errors
-                    ),
+                continue
+            dropped = drop_declarations(original, content_block.math_claims) if drop_unrenderable_claims else None
+            if dropped is not None and dropped.dropped:
+                content_block.metadata = {
+                    **content_block.metadata,
+                    "math_claims_dropped": {
+                        "reason": "; ".join(
+                            (f"claim '{error.claim_id}': " if error.claim_id else "") + error.message
+                            for error in result.errors
+                        ),
+                        "claims": [claim.model_dump() for claim in content_block.math_claims],
+                    },
+                }
+                content_block.content = dropped.content
+                content_block.math_claims = []
+                persist_math_declaration_pass(
+                    sections_dir,
+                    node_id,
+                    phase="generation_claims_dropped",
+                    block_id=content_block.block_id,
+                    original_content=original,
+                    result=RenderedCalculations(content=dropped.content, claims=[], errors=[]),
+                    latency_s=0.0,
                 )
+                continue
+            # ONE error per block, all reasons joined: the retry prompt
+            # keeps a single error per block id (the last one wins in
+            # ``_run_generation_loop``'s ``block_errors`` dict), so
+            # several separate errors would show the model only the
+            # last reason and hide the rest.
+            render_errors[layout_block.id] = SemanticBlockError(
+                "math_claim",
+                layout_block.id,
+                f"Block '{layout_block.id}' math_claims could not be rendered: "
+                + "; ".join(
+                    (f"claim '{error.claim_id}': " if error.claim_id else "") + error.message
+                    for error in result.errors
+                )
+                + (
+                    " (the declarations could not be dropped either: " + "; ".join(dropped.errors) + ")"
+                    if dropped is not None else ""
+                ),
+            )
 
         errors: List[SemanticBlockError] = []
         for content_block, layout_block in zip(blocks, layout_blocks):
