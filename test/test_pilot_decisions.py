@@ -265,6 +265,41 @@ class ClaimLevelRepairTest(unittest.TestCase):
         self.assertTrue(any("'diff' operand 1" in e and "keep this value" in e for e in patched.errors))
         self.assertEqual(patched.content, rendered.content)
 
+    def test_pilot_decision_r3_reordering_shared_operands_is_accepted_without_touching_the_text(self) -> None:
+        """Decision pilot r3 finance (2026-11-26): ``percentage([500000,
+        200000]) = 40`` should be ``percentage([200000, 500000])``. Both
+        positions are also gross_profit's numbers, so the first patch_claim
+        (operand i pinned to position i) refused the correct fix six times.
+        A reorder now moves the anchors and leaves every character as is."""
+        text = (
+            "Revenue is $[[calc:gp#0]]$ and COGS $[[calc:gp#1]]$, so gross profit is $[[calc:gp]]$ "
+            "and the margin is $[[calc:gm]]$ percent."
+        )
+        gp = {"claim_id": "gp", "operation": "difference", "operands": [500000, 300000], "result": 200000}
+        gm = {"claim_id": "gm", "operation": "percentage", "operands": [500000, 200000], "result": 40}
+        rendered = render_declared_calculations(text, _claims(gp, gm))
+        self.assertTrue(rendered.rendered, rendered.errors)  # gm's operands are shared (decision 2)
+        patched = patch_claim(rendered.content, rendered.claims, DeclaredCalculation(
+            claim_id="gm", operation="percentage", operands=[200000, 500000], result=40,
+        ))
+        self.assertTrue(patched.patched, patched.errors)
+        self.assertEqual(patched.content, rendered.content)
+        gp_new, gm_new = patched.claims
+        self.assertEqual(gm_new.operand_anchors[0], gp_new.result_anchors)  # 200000 is where gp's result is
+        self.assertEqual(gm_new.operand_anchors[1], gp_new.operand_anchors[0])  # 500000 is gp's operand 0
+        self.assertEqual(gp_new.model_dump(), rendered.claims[0].model_dump())
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _Harness(
+                tmp,
+                [_response(_block("b1", text, math_claims=[gp, gm])),
+                 _claim_reply(dict(gm, operands=[200000, 500000]))],
+                {"sec": ["b1"]},
+            )
+            h.draft("sec")
+            h.runtime.verify_and_repair_section("sec")
+            summary = h.runtime.finalize()
+            self.assertEqual((summary.claims_pass, summary.claims_fail, summary.repairs_succeeded), (2, 0, 1))
+
     def test_a_proposal_with_another_operand_count_is_refused(self) -> None:
         rendered = render_declared_calculations(_SUM_TEXT, _claims(_sum_claim(36)))
         patched = patch_claim(rendered.content, rendered.claims, DeclaredCalculation(

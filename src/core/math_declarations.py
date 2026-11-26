@@ -462,11 +462,42 @@ def patch_claim(
             for anchor in anchors:
                 others.setdefault(anchor.offset, []).append((claim.claim_id, index))
 
+    # Which OLD operand position each new operand takes. A new operand whose
+    # number is already shown at one of the old claim's operand positions
+    # takes that position as it is -- so a fix that only reorders the
+    # operands (percentage([500000, 200000]) -> percentage([200000, 500000]),
+    # seen in the real pilot on 2026-11-26, where the positions were also
+    # another claim's numbers) changes no character of the text. Only the
+    # operands left over are rewritten, at a position nobody else took.
+    n = len(old.operands)
+    old_texts = [_rendered_text(old, i) for i in range(n)]
+    new_texts = [_rendered_text(new_claim, i) for i in range(n)]
+    position_of: dict = {}
+    taken: set = set()
+    for i in range(n):
+        if new_texts[i] == old_texts[i]:
+            position_of[i] = i
+            taken.add(i)
+    for i in range(n):
+        if i not in position_of:
+            j = next((j for j in range(n) if j not in taken and old_texts[j] == new_texts[i]), None)
+            if j is not None:
+                position_of[i] = j
+                taken.add(j)
+    rewritten: List[tuple] = []  # (new operand index, old position index)
+    for i in range(n):
+        if i not in position_of:
+            j = i if i not in taken else next(j for j in range(n) if j not in taken)
+            position_of[i] = j
+            taken.add(j)
+            rewritten.append((i, j))
+
     edits: dict = {}  # offset -> (old text, new text)
-    groups = [(None, old.result_anchors)] + list(enumerate(old.operand_anchors))
-    for operand_index, anchors in groups:
-        old_text = _rendered_text(old, operand_index)
-        new_text = _rendered_text(new_claim, operand_index)
+    groups = [("result", _rendered_text(old, None), _rendered_text(new_claim, None), old.result_anchors)]
+    groups += [
+        (f"operand {i}", old_texts[j], new_texts[i], old.operand_anchors[j]) for i, j in rewritten
+    ]
+    for label, old_text, new_text, anchors in groups:
         for anchor in anchors:
             if anchor.offset in edits and edits[anchor.offset][1] != new_text:
                 problems.append(f"two positions of this claim share offset {anchor.offset} with different numbers")
@@ -475,7 +506,6 @@ def patch_claim(
                 owners = ", ".join(
                     f"{cid!r} {'result' if idx is None else f'operand {idx}'}" for cid, idx in others[anchor.offset]
                 )
-                label = "result" if operand_index is None else f"operand {operand_index}"
                 problems.append(
                     f"the {label} position (showing {old_text}) is also {owners}; changing it to {new_text} would "
                     "change that claim too -- keep this value"
@@ -504,7 +534,10 @@ def patch_claim(
         source = new_claim if claim.claim_id == old.claim_id else claim
         copy = source.model_copy(deep=True)
         copy.result_anchors = [moved(a) for a in claim.result_anchors]
-        copy.operand_anchors = [[moved(a) for a in anchors] for anchors in claim.operand_anchors]
+        if claim.claim_id == old.claim_id:
+            copy.operand_anchors = [[moved(a) for a in claim.operand_anchors[position_of[i]]] for i in range(n)]
+        else:
+            copy.operand_anchors = [[moved(a) for a in anchors] for anchors in claim.operand_anchors]
         new_claims.append(copy)
     after = verify_declared_anchors(patched, new_claims)
     if after:
