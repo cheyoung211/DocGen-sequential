@@ -227,7 +227,9 @@ class _VerificationPolicyBase:
         """Every action possible now, in the rule's priority order:
         suspended -> FINISH only; else stale-section redrafts, pending
         checks (one per artifact version and family, never repeated),
-        routed repairs with budget left (one per block), then FINISH."""
+        routed repairs with budget left (one per block), then FINISH --
+        offered only when no check is pending (with repairs or redrafts
+        left, it ends as ``stopped_with_pending_actions``)."""
         if tool_executor.is_suspended:
             open_ids = self.open_artifacts(store)
             return [CandidateAction(
@@ -301,6 +303,13 @@ class _VerificationPolicyBase:
             self._note_spent(spent)
         out.extend(repairs)
 
+        if any(option.kind == "check" for option in out):
+            # user decision 2026-11-27 (design §11): no FINISH while a check
+            # is pending -- stopping then only leaves registered checks
+            # unrun (the LLM pilot's two early stops); a stale section's
+            # checks count as pending, since its verdicts are not live
+            return out
+
         open_ids = self.open_artifacts(store)
         if out:
             reason = "stopped_with_pending_actions"
@@ -348,7 +357,7 @@ What the actions do:
 - CHECK runs the verifier on one artifact version for one family ("math" = the calculations declared in a block, "dependency" = a section's citation/reuse obligations). A version is checked at most once per family.
 - REPAIR changes the named block in the way its failure was routed to. Each block has a small repair limit per family. The repaired block gets a new version, which needs a new CHECK before its verdict is known.
 - REDRAFT rewrites a section because a section it read changed. Its blocks get new versions, which need new CHECKs.
-- FINISH ends the episode. Everything without a PASS is reported as unresolved, and a constraint that was never checked is reported as unverified.
+- FINISH ends the episode. It is offered only when no check is pending. Everything without a PASS is reported as unresolved; a repair you did not try stays unresolved.
 
 Answer with exactly one JSON object and nothing else:
 {"choice": "A<n>", "reason": "<one short sentence>"}"""

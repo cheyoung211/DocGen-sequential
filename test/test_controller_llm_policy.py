@@ -4,8 +4,8 @@ Design: docs/av_stage4_i1_controller_design.md §9. The LLM picks one of the
 rule policy's candidate actions (A1 is always the rule's own choice); what a
 check covers and how a repair is made stay the shared path's. These tests
 pin that: picking A1 every time reproduces the rule episode; a different
-pick is carried out as listed; finishing early is reported honestly (checks
-that never ran stay visible); a bad answer falls back to the rule's choice
+pick is carried out as listed; FINISH is not offered while a check is
+pending, and finishing with a repair left is reported; a bad answer falls back to the rule's choice
 and is counted; one candidate means no LLM call; every call is charged on
 the episode's ledger and the run's usage sink.
 """
@@ -52,7 +52,7 @@ def _choose_kind(kind: str) -> Callable[[str], str]:
     """The first listed action of ``kind`` (e.g. "FINISH")."""
 
     def pick(prompt: str) -> str:
-        match = re.search(rf"^(A\d+)\. {kind}\b", prompt, re.M)
+        match = re.search(rf"^(A\d+)\. (?:{kind})\b", prompt, re.M)
         assert match, prompt
         return json.dumps({"choice": match.group(1), "reason": f"take {kind}"})
 
@@ -85,26 +85,48 @@ class SameChoicesAsRuleTest(unittest.TestCase):
                     (summary.claims_pass, summary.claims_fail, summary.repairs_succeeded, summary.checks_executed),
                 )
                 if policy == "llm":
-                    # check vs finish, then repair vs finish; the last step has FINISH alone -> no call
-                    self.assertEqual(len(chooser.prompts), 2)
-                    self.assertEqual(report.llm_decision_counts, {"llm": 2, "single_candidate": 1})
+                    # CHECK alone (FINISH is not offered while a check is pending) -> no call;
+                    # repair vs finish -> one call; FINISH alone -> no call
+                    self.assertEqual(len(chooser.prompts), 1)
+                    self.assertEqual(report.llm_decision_counts, {"llm": 1, "single_candidate": 2})
                     self.assertTrue(all(d.same_as_rule for d in report.llm_decisions))
                     self.assertEqual(report.policy, "llm")
         self.assertEqual(outcomes["rule"], outcomes["llm"])
 
 
 class OtherChoiceTest(unittest.TestCase):
-    def test_finishing_early_is_carried_out_and_reported_with_the_unrun_check(self) -> None:
+    def test_finish_is_not_offered_while_a_check_is_pending(self) -> None:
+        """Design §11: stopping with a check pending only leaves it unrun."""
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _Harness(
+                tmp,
+                [_response(_block("b1", _SUM_TEXT, math_claims=[_sum_claim(36)]),
+                           _block("b2", _SUM_TEXT, math_claims=[_sum_claim(35)]))],
+                {"sec": ["b1", "b2"]},
+            )
+            _mirror(h, "sec")
+            h.runtime._usage_sink = []
+            chooser = _Chooser(_choose_kind("FINISH|CHECK"))
+            report = _llm_runner(h, chooser).run_episode("after drafting")
+            for prompt in chooser.prompts:
+                if re.search(r"^A\d+\. CHECK", prompt, re.M):
+                    self.assertNotRegex(prompt, re.compile(r"^A\d+\. FINISH", re.M))
+            # every registered check ran before the episode could end
+            self.assertEqual((report.registered_checks, report.checks_with_live_verdict), (2, 2))
+            self.assertEqual(report.llm_decision_counts.get("fallback"), None)
+            self.assertEqual(report.history[-1], "finish:stopped_with_pending_actions")  # a repair was left
+
+    def test_finishing_with_a_repair_left_is_carried_out_and_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = _wrong_sum(tmp)
             report = _llm_runner(h, _Chooser(_choose_kind("FINISH"))).run_episode("after drafting")
-            self.assertEqual(report.history, ["finish:stopped_with_pending_actions"])
+            self.assertEqual(report.history, ["check:b1@1", "finish:stopped_with_pending_actions"])
             self.assertEqual(report.unresolved_artifact_ids, ["b1"])
-            # the registered check that never ran stays visible
-            self.assertEqual((report.registered_checks, report.checks_with_live_verdict), (1, 0))
-            self.assertEqual(report.llm_decision_counts, {"llm": 1, "llm_differs_from_rule": 1})
-            self.assertEqual(_check_calls(h.runtime), [])
-            self.assertFalse(h.runtime.summary().verified)
+            self.assertEqual((report.registered_checks, report.checks_with_live_verdict), (1, 1))
+            self.assertEqual(report.llm_decision_counts, {"single_candidate": 1, "llm": 1, "llm_differs_from_rule": 1})
+            summary = h.runtime.summary()
+            self.assertEqual((summary.claims_fail, summary.repairs_attempted), (1, 0))
+            self.assertFalse(summary.verified)
 
     def test_a_non_first_pick_is_the_action_carried_out(self) -> None:
         """Two blocks with a pending check each: picking A2 checks the second first."""
@@ -129,14 +151,15 @@ class FallbackTest(unittest.TestCase):
     def test_an_unusable_answer_takes_the_rule_choice_and_is_counted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = _wrong_sum(tmp, _claim_reply(_sum_claim(35)))
-            answers = iter(["not json", json.dumps({"choice": "A9"}), json.dumps({"choice": "A1"})])
+            answers = iter(["not json", json.dumps({"choice": "A9"})])
             chooser = _Chooser(lambda prompt: next(answers))
             report = _llm_runner(h, chooser, llm_max_attempts=2).run_episode("after drafting")
-            # step 1: two bad answers -> fallback (the rule's CHECK); step 2: A1 (REPAIR); then FINISH alone
+            # CHECK alone; repair vs finish: two bad answers -> fallback (the rule's REPAIR); FINISH alone
             self.assertEqual(report.history, ["check:b1@1", "patch:b1@1", "finish:resolved"])
-            self.assertEqual(report.llm_decision_counts, {"fallback": 1, "llm": 1, "single_candidate": 1})
-            self.assertIn("A9", report.llm_decisions[0].error)
-            self.assertEqual(len(chooser.prompts), 3)
+            self.assertEqual(report.llm_decision_counts, {"fallback": 1, "single_candidate": 2})
+            self.assertIn("A9", report.llm_decisions[1].error)
+            self.assertEqual(report.llm_decisions[1].chosen_kind, "repair")
+            self.assertEqual(len(chooser.prompts), 2)
 
 
 class CostAndPromptTest(unittest.TestCase):
@@ -146,9 +169,9 @@ class CostAndPromptTest(unittest.TestCase):
             chooser = _Chooser(_choose("A1"))
             _llm_runner(h, chooser).run_episode("after drafting")
             costs = [c for c in h.runtime.store.log.costs if c.stage == "llm_controller_decision"]
-            self.assertEqual(len(costs), 2)
-            self.assertEqual(sum(c.total_tokens for c in costs), 220)
-            self.assertEqual(len(h.runtime._usage_sink), 2)
+            self.assertEqual(len(costs), 1)
+            self.assertEqual(sum(c.total_tokens for c in costs), 110)
+            self.assertEqual(len(h.runtime._usage_sink), 1)
             # the text agent's own calls were not routed through the controller model
             self.assertEqual(h.llm.calls, 2)
 
@@ -157,10 +180,9 @@ class CostAndPromptTest(unittest.TestCase):
             h = _wrong_sum(tmp, _claim_reply(_sum_claim(35)))
             chooser = _Chooser(_choose("A1"))
             _llm_runner(h, chooser).run_episode("after drafting")
-            first, second = chooser.prompts
-            self.assertRegex(first, r"A1\. CHECK block b1 \(v1\): math, 1 constraint")
-            self.assertRegex(first, r"A2\. FINISH: stop now")
-            self.assertIn("no verdict yet 1", first)
+            [second] = chooser.prompts  # the CHECK step had one candidate, no call
+            self.assertRegex(second, r"A2\. FINISH: stop now")
+            self.assertIn("FAIL 1", second)
             # after the FAIL: the failure, its repair budget, and the routed repair
             self.assertIn("FAIL", second)
             self.assertIn("repairs spent on b1: 0 of 2", second)
@@ -186,7 +208,7 @@ class PipelineTest(unittest.TestCase):
             a1 = json.dumps({"choice": "A1", "reason": "follow the list"})
             pipeline = _pipeline(
                 tmp,
-                [_response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(36)])), a1, a1, _claim_reply(_sum_claim(35))],
+                [_response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(36)])), a1, _claim_reply(_sum_claim(35))],
                 {"src": ["s1"]},
             )
             pipeline.dependency_verification_enabled = False
@@ -198,7 +220,7 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual((metadata["execution_mode"], metadata["controller_policy"]), ("controller", "llm"))
             [episode] = metadata["controller_episodes"]
             self.assertEqual(episode["policy"], "llm")
-            self.assertEqual(episode["llm_decision_counts"], {"llm": 2, "single_candidate": 1})
+            self.assertEqual(episode["llm_decision_counts"], {"llm": 1, "single_candidate": 2})
             self.assertEqual(episode["finish_reason"], "resolved")
             self.assertTrue(metadata["math_verification_summary"]["verified"])
 
