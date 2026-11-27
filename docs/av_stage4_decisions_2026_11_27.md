@@ -175,6 +175,7 @@
 | 기호가 필요한 금액 | **최대한 단어로 쓴다** ("400000 dollars"). | 작성 프롬프트 공통 규칙(inline·extract 두 모드): "400000 dollars", "15 euros", "25 percent"로 쓰고 "$400000", "\$400000", "25\%"는 쓰지 않는다. 문장 속 `$`는 수식을 연다. `f` r3와 `g` r1에서 `$0.40`이 컴파일을 깨뜨렸고, 컴파일 수리로도 고쳐지지 않았다. |
 | 추출 agent의 오독 | **우선 프롬프트에 오독 사례를 넣는다.** | `CALC_EXTRACTION_PITFALLS`를 추출 프롬프트와 재선언 프롬프트에 넣었다. 사례는 모두 pilot `f`/`g`에서 실제로 나온 것이다: 첨자·위첨자·"Year 1" 같은 label 숫자, "분수 × 100"은 한 계산(percentage_change/percentage), `100 - 60 = 40`의 operand, 하락을 양수로 쓴 경우는 선언하지 않음, 답하기 전에 직접 계산해 볼 것. 재선언 프롬프트에는 "`null`은 직접 계산해 확인한 뒤에만"을 더했다. |
 
-- TextAgent `SYSTEM_PROMPT` hash: `1a6c611af74bff00` → 아래 커밋 기준 값(run 기록의 `text_agent_prompt_hash`에 남는다).
+- TextAgent `SYSTEM_PROMPT` hash: `1a6c611af74bff00` → `71186d59cb0796d2` (inline 모드 기준. extract 모드의 hash는 run 기록의
+  `text_agent_prompt_hash`에 남는다).
 - 테스트: `test/test_calc_extraction.py` +3 (두 작성 프롬프트의 금액 규칙, 추출·재선언 프롬프트의 사례).
   전체 1477 passed / 기존 50 failed 그대로.
