@@ -397,5 +397,44 @@ class ExtractModeRuntimeTest(unittest.TestCase):
             self.assertEqual(len(saved["b1"]["math_claims"]), 2)  # kept from the first draft
 
 
+class PromptGuidanceTest(unittest.TestCase):
+    """2026-11-27 user decisions after pilot g: amounts that need a symbol are
+    written in words (twice a bare "$0.40" in prose broke the compile and
+    compile repair could not fix it), and the extractor and the
+    re-declaration see the misreadings the pilots showed."""
+
+    def test_both_writer_prompts_ask_for_amounts_in_words(self) -> None:
+        for prompt in (SYSTEM_PROMPT, EXTRACT_MODE_SYSTEM_PROMPT):
+            self.assertIn('"400000\n  dollars"', prompt)
+            self.assertIn('never "$400000"', prompt)
+
+    def test_the_extraction_prompt_lists_the_pilot_misreadings(self) -> None:
+        from src.agents.text_agent import CALC_EXTRACTION_PITFALLS
+
+        prompt = TextAgent._calc_extraction_prompt([], {})
+        self.assertIn(CALC_EXTRACTION_PITFALLS, prompt)
+        for case in ("`Revenue_{t-1}`", '"Year 1"', "percentage_change of [100, 120]", "12.5 percent drop"):
+            self.assertIn(case, CALC_EXTRACTION_PITFALLS)
+
+    def test_the_redeclaration_prompt_lists_them_too(self) -> None:
+        from src.agents.text_agent import CALC_EXTRACTION_PITFALLS
+
+        misread = _spec(_TEXT, "percentage", ["100", "120"], ("20", 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _extract_harness(
+                tmp,
+                [
+                    _response(_block("b1", _TEXT)),
+                    _extraction(_answer("b1", [misread])),
+                    json.dumps({"claim": None}),
+                    json.dumps({"claim": None}),
+                ],
+            )
+            h.draft("sec")
+            h.runtime.verify_and_repair_section("sec")
+            self.assertIn(CALC_EXTRACTION_PITFALLS, h.llm.prompts[2])
+            self.assertIn('Answer {"claim": null} only after computing', h.llm.prompts[2])
+
+
 if __name__ == "__main__":
     unittest.main()

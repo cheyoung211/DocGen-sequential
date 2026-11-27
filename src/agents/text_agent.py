@@ -448,6 +448,9 @@ Generate content for exactly the requested layout blocks.
   math in prose, or the block's own math body for an `equation` block. Never
   write a LaTeX math command or expression as bare text outside `$...$`
   (wrong: "for every \epsilon > 0"; right: "for every $\epsilon > 0$").
+- Write money and other amounts that would need a symbol in words: "400000
+  dollars", "15 euros", "25 percent" -- never "$400000", "\$400000" or
+  "25\%". A bare `$` opens math mode and breaks the document.
 - Matrix notation (`matrix`, `pmatrix`, `bmatrix`, `vmatrix`, `Vmatrix`,
   `smallmatrix`) is allowed inside `$...$` in any block type's content, not
   only `equation` -- it is not numbered/labeled, so it never needs its own
@@ -595,6 +598,24 @@ EXTRACT_MODE_REMEDIATION_HINTS: Dict[str, str] = {
         "numbers so the calculation is right, keep the rest of the block, and write numbers as plain digits."
     ),
 }
+
+#: Misreadings seen in the real extract-mode pilots (2026-11-27,
+#: ``math_pilot_f``/``math_pilot_g``) -- user decision: put them in the prompt.
+CALC_EXTRACTION_PITFALLS = (
+    "Common misreadings -- do not make them:\n"
+    "- A number inside a subscript or superscript, or a label, is never an operand or a result: the 1 of "
+    "`Revenue_{t-1}`, the 2 of `x^2` or `(...)^2`, the 1 of \"Year 1\", the 3 of \"Step 3\".\n"
+    "- A fraction times 100 is ONE calculation: `\\frac{120 - 100}{100} \\times 100 = 20` is "
+    "percentage_change of [100, 120] with result 20 -- not a difference of 120 and 100.\n"
+    "- `\\frac{41}{110} \\times 100 = 37.27` is percentage of [41, 110] = 37.27, not ratio (ratio has no "
+    "\\times 100) and not product.\n"
+    "- An operand comes from the same calculation: in `100 - 60 = 40` the operands are 100 and 60 and the "
+    "result 40; never take the result of one line as an operand of an unrelated one.\n"
+    "- A decrease written as a positive number (\"fell from 40 to 35, a 12.5 percent drop\") does not match "
+    "percentage_change, which gives -12.5: do not declare it.\n"
+    "- Compute the operation on the operand values yourself before answering: if it does not give the "
+    "result number, you chose the wrong operation, operands or order.\n"
+)
 
 CALC_EXTRACTION_SYSTEM_PROMPT = (
     "You find the calculations stated in finished document text. Its numbers are tagged with refs; you answer "
@@ -1138,6 +1159,9 @@ class TextAgent:
             "Operations: `sum`, `mean`, `product`; `difference` is the first operand minus all the others; "
             "`ratio` is a/b; `percentage` is a/b*100; `percentage_change` is (new-old)/old*100 with operands "
             "[old, new]; `power` has operands [base, exponent].\n\n"
+            + CALC_EXTRACTION_PITFALLS
+            + "Answer {\"claim\": null} only after computing the declared operation on its operand values and "
+            "checking that those numbers really are what the text combines.\n\n"
             f"Block:\n{tagged_text(block.content, candidates)}"
         )
         last_error: Optional[str] = None
@@ -1409,6 +1433,7 @@ class TextAgent:
             "its operands in that order, even if the text's arithmetic looks wrong (a verifier checks it later). "
             "A number may be an operand of several calculations. Only use refs that are tagged; numbers that "
             "are not tagged (for example with thousands separators) cannot be used.\n\n"
+            + CALC_EXTRACTION_PITFALLS + "\n"
             "Answer with JSON only: {\"blocks\": [{\"block_id\": \"...\", \"claims\": [{\"operation\": "
             "\"difference\", \"operands\": [\"n3\", \"n4\"], \"result\": \"n5\"}]}]}, one entry per block; "
             "a block with no calculation has \"claims\": [].\n\n"
