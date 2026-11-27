@@ -175,3 +175,38 @@ episode가 끝날 때 provider가 낸 모든 (artifact, 제약)이 다음 셋 �
 
 변이 검사 8개 모두 잡힌다: 인용 라우팅, producer 중복 쓰기, 검사 미집계, 초안 작성 중 legacy 검사, stale 재작성,
 수리 상한, 정지 무시, 같은 버전 재검사. 마지막 것은 처음에 잡히지 않아서 "검사 실패" 테스트를 추가했다.
+
+## 8. 실제 Qwen pilot (controller 모드, 코드 `7e93694`)
+
+같은 명령에 `--execution-mode controller`를 붙여 16회 돌렸다. 산출물 `outputs/math_pilot_ctl_r{1..4}`.
+비교 대상은 legacy 모드 `outputs/math_pilot_h_r*`(코드 `9ca2aef`, 프롬프트 동일)이다.
+run마다 새로 생성하므로 두 pilot의 문서는 서로 다르다. 같은 문서에 대한 두 모드의 일치는 §7의 테스트가 확인한다.
+
+| 항목 (verifier arm) | legacy `h` | controller `ctl` |
+|---|---|---|
+| 완료 | 7/8 | 7/8 |
+| 판정 claim: PASS / FAIL / 판정 없음 | 43 / 3 / 0 | 24 / 5 / 7 |
+| 수리 attempted / applied / succeeded | 9 / 1 / 1 | 6 / 0 / 0 |
+| 재선언: 받아들임 / 거부 / "본문 오류" 확인 | 1 / 0 / 8 | 0 / 4 / 4 |
+| 수리가 본문을 바꾼 횟수 | 0 | 0 |
+| 인용 의무 PASS | 4/4 | 4/4 |
+| 검사 실행 (계산 / 인용) | 22 / 4 | 13 / 4 |
+| LLM 호출, 토큰 | 150, 408k | 139, 384k |
+| controller episode / step | — | 7 / 30 (check 17, patch 6, finish 7) |
+| episode 종료 사유 | — | resolved 4, unresolved_remaining 3 |
+
+no_trigger arm(계산 검사 꺼짐, 인용 검사 켜짐): 완료 8/8, episode 8개(check 4, finish 8), 모두 resolved.
+
+- **controller가 실제 run에서 의도대로 동작했다.**
+  - 초안 작성 중에는 mirror만 했다.
+  - episode가 블록마다 한 번씩 검사했다.
+  - FAIL이 나면 라우팅된 블록에 재선언을 시도했다. 블록마다 수리 상한 2회였다.
+  - 끝나지 않은 것은 `unresolved_remaining`으로 보고하고 끝났다.
+  - 반복 감지, 최대 step 같은 가드는 한 번도 걸리지 않았다.
+  - 등록된 검사와 판정이 있는 검사 수가 모든 episode에서 같았다. 등록만 되고 실행되지 않은 검사는 없었다.
+- **판정 없음 7개**는 모두 한 run(r2 verifier 금융)에서 나왔다. 이 run은 초안 작성 중에 중단되었다
+  (`content_generation_error`). controller 모드는 초안이 다 쓰인 뒤에 검사하므로, 중간에 멈춘 run의 섹션은 검사되지
+  않고 "최신 버전 미검증"으로 보고된다. legacy 모드는 섹션을 쓸 때마다 검사하므로, 같은 상황에서도 판정이 남는다.
+  두 모드의 **실제 차이**이고, 빠뜨린 검사가 아니다.
+- 남은 FAIL 5개는 지난 pilot들과 같은 성격이다. 추출 agent의 오독을 재선언으로 바로잡지 못한 경우다. 본문은 바뀌지 않았다.
+- 반복 감시 항목(수리가 본문을 바꾼 횟수)은 두 모드 모두 0이다.
