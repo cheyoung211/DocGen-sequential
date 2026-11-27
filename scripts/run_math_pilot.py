@@ -342,14 +342,17 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
         "code_commit": metadata.get("code_commit"),
         # I1: which mode decided checking/repair, and the controller's episodes
         "execution_mode": metadata.get("execution_mode"),
+        "controller_policy": metadata.get("controller_policy"),
         "controller": _controller_totals(metadata.get("controller_episodes") or []),
     }
 
 
 def _controller_totals(episodes: List[Dict[str, Any]]) -> Dict[str, Any]:
     actions: Counter = Counter()
+    llm: Counter = Counter()
     for episode in episodes:
         actions.update(episode.get("actions") or {})
+        llm.update(episode.get("llm_decision_counts") or {})
     return {
         "episodes": len(episodes),
         "steps": sum(int(e.get("steps") or 0) for e in episodes),
@@ -358,6 +361,7 @@ def _controller_totals(episodes: List[Dict[str, Any]]) -> Dict[str, Any]:
         "stop_reasons": [e.get("stop_reason") for e in episodes],
         "registered_checks": sum(int(e.get("registered_checks") or 0) for e in episodes[-1:]),
         "checks_with_live_verdict": sum(int(e.get("checks_with_live_verdict") or 0) for e in episodes[-1:]),
+        "llm_decisions": dict(llm),
     }
 
 
@@ -830,6 +834,13 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 "finish_reasons": dict(Counter(
                     reason for r in runs for reason in (r.get("controller") or {}).get("finish_reasons", [])
                 )),
+                "llm_decisions": dict(sum(
+                    (Counter((r.get("controller") or {}).get("llm_decisions") or {}) for r in runs), Counter()
+                )),
+                "registered_checks": sum((r.get("controller") or {}).get("registered_checks", 0) for r in runs),
+                "checks_with_live_verdict": sum(
+                    (r.get("controller") or {}).get("checks_with_live_verdict", 0) for r in runs
+                ),
             },
             "markdown_final_tex_marker_lines": [
                 f"{r['request_id']}: {line}" for r in runs for line in (r.get("markdown") or {}).get("final_tex_marker_lines", [])
@@ -956,6 +967,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="legacy: the runtime's fixed loops decide checking/repair; controller: a LangGraph controller "
              "episode decides (I1). Same in both arms.",
     )
+    parser.add_argument(
+        "--controller-policy", choices=("rule", "llm"), default="rule",
+        help="controller mode: 'rule' takes the first candidate action; 'llm' lets the text model pick one "
+             "of the same candidates.",
+    )
     args = parser.parse_args(argv)
 
     out_dir = Path(args.out_dir)
@@ -969,6 +985,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             dependency_verification_enabled=(args.dependency_verifier == "on"),
             calc_declaration_mode=args.calc_declaration_mode,
             execution_mode=args.execution_mode,
+            controller_policy=args.controller_policy,
         )
 
     config = {
@@ -978,6 +995,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "dependency_verifier": args.dependency_verifier,
         "calc_declaration_mode": args.calc_declaration_mode,
         "execution_mode": args.execution_mode,
+        "controller_policy": args.controller_policy,
     }
     items = load_items(Path(args.dataset), args.ids)
     report = run_pilot(

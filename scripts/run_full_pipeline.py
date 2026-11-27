@@ -184,6 +184,7 @@ def _build_run_result(
     dependency_verification_summary: Optional[DependencyVerificationSummary] = None,
     calc_declaration_mode: str = "inline",
     execution_mode: str = "legacy",
+    controller_policy: Optional[str] = None,
     controller_episodes: Optional[List[Dict[str, Any]]] = None,
 ) -> RunResult:
     """Assemble the full evaluation-layer RunResult for one request.
@@ -242,6 +243,7 @@ def _build_run_result(
             text_agent_prompt_hash=_text_agent_prompt_hash(calc_declaration_mode),
             calc_declaration_mode=calc_declaration_mode,
             execution_mode=execution_mode,
+            controller_policy=controller_policy,
             controller_episodes=controller_episodes,
             planner_prompt_hash=_planner_prompt_hash(),
             text_agent_enabled_validators_snapshot=dict(text_agent_enabled_validators or {}),
@@ -286,6 +288,7 @@ def _write_run_log(
     dependency_verification_summary: Optional[DependencyVerificationSummary] = None,
     calc_declaration_mode: str = "inline",
     execution_mode: str = "legacy",
+    controller_policy: Optional[str] = None,
     controller_episodes: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """Persist one request's outcome to ``<project_dir>/run_result.json``.
@@ -322,6 +325,7 @@ def _write_run_log(
                 dependency_verification_summary=dependency_verification_summary,
                 calc_declaration_mode=calc_declaration_mode,
                 execution_mode=execution_mode,
+                controller_policy=controller_policy,
                 controller_episodes=controller_episodes,
             )
             project_dir.mkdir(parents=True, exist_ok=True)
@@ -476,6 +480,7 @@ class DocGenPipeline:
     # Class-level defaults: tests (and any caller) that build a pipeline
     # without __init__ keep the legacy behavior unchanged.
     execution_mode: str = "legacy"
+    controller_policy: str = "rule"
     _controller_runner: Optional["ControllerModeRunner"] = None
 
     def __init__(self,
@@ -494,7 +499,8 @@ class DocGenPipeline:
                  math_time_budget_s: Optional[float] = None,
                  dependency_verification_enabled: bool = True,
                  calc_declaration_mode: str = "extract",
-                 execution_mode: str = "legacy"):
+                 execution_mode: str = "legacy",
+                 controller_policy: str = "rule"):
 
         # 'none' disables image generation entirely for this run: no image
         # model is loaded, and the planner is instructed (and validated) to
@@ -520,6 +526,12 @@ class DocGenPipeline:
         if execution_mode not in ("legacy", "controller"):
             raise ValueError(f"execution_mode must be 'legacy' or 'controller', got {execution_mode!r}")
         self.execution_mode = execution_mode
+        # who picks the controller's next action: "rule" (the first
+        # candidate) or "llm" (the text model picks among the same
+        # candidates); only read in controller mode
+        if controller_policy not in ("rule", "llm"):
+            raise ValueError(f"controller_policy must be 'rule' or 'llm', got {controller_policy!r}")
+        self.controller_policy = controller_policy
         self._controller_runner: Optional[ControllerModeRunner] = None
 
         clients = {}
@@ -666,6 +678,7 @@ class DocGenPipeline:
                 dependency_verification_summary=_dependency_summary_for_log(),
                 calc_declaration_mode=self.text_agent.calc_declaration_mode,
                 execution_mode=self.execution_mode,
+                controller_policy=self.controller_policy if self.execution_mode == "controller" else None,
                 controller_episodes=(
                     [r.model_dump(mode="json") for r in self._controller_runner.reports]
                     if self._controller_runner is not None else None
@@ -728,7 +741,11 @@ class DocGenPipeline:
                     event_logger=event_logger, token_usage_records=token_usage_records,
                 )
                 if math_runtime is not None and self.execution_mode == "controller":
-                    self._controller_runner = ControllerModeRunner(math_runtime)
+                    self._controller_runner = ControllerModeRunner(
+                        math_runtime, policy=self.controller_policy,
+                        generator=self.text_agent.llm if self.controller_policy == "llm" else None,
+                        model_name=self.text_model,
+                    )
                 math_state["runtime"] = math_runtime
             self.last_run = {
                 "request_id": request_id, "project_dir": project_dir, "graph": graph,
@@ -1236,6 +1253,11 @@ def main():
              "policy) over the same store, checker, constraint set, routing and repair execution.",
     )
     parser.add_argument(
+        "--controller-policy", choices=("rule", "llm"), default="rule",
+        help="Controller mode only: 'rule' takes the first candidate action each step; 'llm' lets the text "
+             "model pick one of the same candidates (the checks and repairs themselves are unchanged).",
+    )
+    parser.add_argument(
         "--calc-declaration-mode", choices=("extract", "inline"), default="extract",
         help="How calculations are declared for the math verifier. 'extract' (default, 2026-11-27): the "
              "writer writes plain text and a separate extraction call declares the calculations, accepted "
@@ -1353,6 +1375,7 @@ def main():
         dependency_verification_enabled=not args.disable_dependency_verifier,
         calc_declaration_mode=args.calc_declaration_mode,
         execution_mode=args.execution_mode,
+        controller_policy=args.controller_policy,
     )
 
     if args.dataset:

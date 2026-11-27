@@ -24,9 +24,13 @@ What the two modes share, by construction:
   or its repair executor runs is logged once in the store's run log and
   counted from there (``runtime.absorb_tool_log``).
 
-What differs is only who decides: here ``VerificationRuleController`` reads
-the store's live evidence and staleness after every step and picks the next
-action; the legacy path runs fixed loops. Repairs are carried out by the
+What differs is only who decides: here a policy reads the store's live
+evidence and staleness after every step and picks the next action; the
+legacy path runs fixed loops. Both policies choose from the same candidate
+list (``_VerificationPolicyBase.candidates``, in the rule's priority order):
+``VerificationRuleController`` takes the first, ``VerificationLLMController``
+(round 2, design §9) lets the LLM pick one -- so the model decides only the
+order and when to stop, never what a check covers or how a repair is made. Repairs are carried out by the
 controller's ``ToolExecutor`` -> ``RepairOperationExecutor`` -> the two
 producers below, so each repaired artifact gets exactly one new version
 (the producer mirrors only the other level: the owning section after a
@@ -42,7 +46,8 @@ redrafts it. The legacy path redrafts every content-read dependent.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, Set, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -138,23 +143,25 @@ class SectionRedraftProducer:
         )
 
 
-class VerificationRuleController:
-    """Rule-based ``ControllerPolicy`` for the document episode. One action
-    per step, re-reading the store's live evidence and staleness every time:
+@dataclass
+class CandidateAction:
+    """One action the policy could take this step. ``commit`` records the
+    choice in the policy's own bookkeeping (a version checked for a family,
+    a redraft counted, a route handed to the block producer); it runs only
+    for the action actually chosen."""
 
-    1. The executor is suspended (budget/action cap) -> FINISH.
-    2. A drafted section is stale (a section it read changed) -> redraft it
-       (PATCH on the SECTION), at most ``max_redrafts_per_section`` times.
-    3. An artifact has a checked constraint without a live verdict -> CHECK
-       it, one family at a time; an artifact version is never checked twice
-       for the same family (a check that could not run leaves the item
-       unresolved, it is not retried forever).
-    4. A live verdict the shared routing can act on -> PATCH the routed
-       block, unless that (family, block) repair budget is spent (then the
-       budget event is recorded and the FAIL stays unresolved).
-    5. Nothing left to do -> FINISH, ``resolved`` only if every checked
-       constraint has a live PASS.
-    """
+    kind: str  # "redraft" | "check" | "repair" | "finish"
+    call: ToolCall
+    label: str
+    commit: Callable[[], None] = field(default=lambda: None)
+
+
+class _VerificationPolicyBase:
+    """Candidate enumeration shared by the rule and the LLM policies. The
+    list is in the rule's priority order, so the rule policy is "take the
+    first candidate"; the LLM policy chooses among the same candidates, so
+    what a check covers and how a repair is made never depend on which
+    policy runs -- only the order and the moment to stop do."""
 
     def __init__(
         self,
@@ -204,19 +211,42 @@ class VerificationRuleController:
         open_ids.extend(s for s in self._sections(store) if store.is_stale(s) and s not in open_ids)
         return open_ids
 
-    # -- policy --
+    def _count_redraft(self, section_id: str) -> None:
+        self._redrafts[section_id] = self._redrafts.get(section_id, 0) + 1
 
-    def decide(self, state: ControllerState, store: ArtifactGraphStore, tool_executor: ToolExecutor) -> ToolCall:
+    def _hand_route(self, route: RepairRoute) -> None:
+        self._routes[route.block_id] = route
+
+    def _note_spent(self, routes: List[RepairRoute]) -> None:
+        for route in routes:
+            self._runtime.note_repair_budget_spent(route)
+
+    # -- candidates --
+
+    def candidates(self, store: ArtifactGraphStore, tool_executor: ToolExecutor) -> List[CandidateAction]:
+        """Every action possible now, in the rule's priority order:
+        suspended -> FINISH only; else stale-section redrafts, pending
+        checks (one per artifact version and family, never repeated),
+        routed repairs with budget left (one per block), then FINISH."""
         if tool_executor.is_suspended:
-            return FinishCall(reason="budget_exhausted", unresolved_artifact_ids=self.open_artifacts(store))
+            open_ids = self.open_artifacts(store)
+            return [CandidateAction(
+                "finish", FinishCall(reason="budget_exhausted", unresolved_artifact_ids=open_ids),
+                f"FINISH (budget exhausted): {len(open_ids)} artifact(s) still open",
+            )]
 
+        out: List[CandidateAction] = []
         for section_id in self._sections(store):
-            if store.is_stale(section_id) and self._redrafts.get(section_id, 0) < self._max_redrafts:
-                self._redrafts[section_id] = self._redrafts.get(section_id, 0) + 1
-                return PatchCall(
-                    target=store.latest(section_id).ref,
-                    feedback_text="a section this one read changed after it was drafted",
-                )
+            used = self._redrafts.get(section_id, 0)
+            if store.is_stale(section_id) and used < self._max_redrafts:
+                ref = store.latest(section_id).ref
+                out.append(CandidateAction(
+                    "redraft",
+                    PatchCall(target=ref, feedback_text="a section this one read changed after it was drafted"),
+                    f"REDRAFT section {section_id} (v{ref.version}): a section it read changed after it was "
+                    f"drafted; its checks wait for the new version (redraft {used + 1} of {self._max_redrafts})",
+                    commit=lambda s=section_id: self._count_redraft(s),
+                ))
 
         for ref in self.check_order(store):
             live = {e.constraint_id for e in store.live_evidence(ref.artifact_id)}
@@ -228,27 +258,292 @@ class VerificationRuleController:
                 key = (ref.artifact_id, ref.version, family)
                 if key in self._checked:
                     continue
-                self._checked.add(key)
-                return CheckCall(artifact=ref, constraints=pending[family], context=self._runtime.checked_context(ref))
+                out.append(CandidateAction(
+                    "check",
+                    CheckCall(artifact=ref, constraints=pending[family], context=self._runtime.checked_context(ref)),
+                    f"CHECK {ref.kind.value} {ref.artifact_id} (v{ref.version}): {family}, "
+                    f"{len(pending[family])} constraint(s) without a verdict",
+                    commit=lambda k=key: self._checked.add(k),
+                ))
 
+        spent: List[RepairRoute] = []
+        routed_blocks: Set[str] = set()
+        repairs: List[CandidateAction] = []
         for ref in self.check_order(store):
             for evidence in sorted(store.live_evidence(ref.artifact_id), key=lambda e: e.constraint_id):
                 if evidence.outcome == CheckOutcome.PASS:
                     continue
                 route = self._runtime.route_for(evidence)
-                if route is None:
+                if route is None or route.block_id in routed_blocks:
                     continue
                 target = store.latest(route.block_id)
                 if target is None:
                     continue
                 if not self._runtime.repair_budget_left(route):
-                    self._runtime.note_repair_budget_spent(route)
+                    spent.append(route)
                     continue
-                self._routes[route.block_id] = route
-                return PatchCall(target=target.ref, feedback_text=route.feedback)
+                routed_blocks.add(route.block_id)
+                how = (
+                    f"claim-level repair of {route.claim_id}" if route.claim_id
+                    else f"rewrite the block ({route.error_code})"
+                )
+                repairs.append(CandidateAction(
+                    "repair",
+                    PatchCall(target=target.ref, feedback_text=route.feedback),
+                    f"REPAIR block {route.block_id} (v{target.ref.version}) for {evidence.constraint_id} "
+                    f"[{evidence.outcome.value} on {ref.artifact_id}]: {how}; repair "
+                    f"{self._runtime.repairs_spent(route) + 1} of {self._runtime.max_repair_rounds}",
+                    commit=lambda r=route: self._hand_route(r),
+                ))
+        if not out:
+            # the rule path reaches its repair loop only when nothing is
+            # stale or pending; a spent budget is recorded from there
+            self._note_spent(spent)
+        out.extend(repairs)
 
         open_ids = self.open_artifacts(store)
-        return FinishCall(reason="unresolved_remaining" if open_ids else "resolved", unresolved_artifact_ids=open_ids)
+        if out:
+            reason = "stopped_with_pending_actions"
+        else:
+            reason = "unresolved_remaining" if open_ids else "resolved"
+        out.append(CandidateAction(
+            "finish",
+            FinishCall(reason=reason, unresolved_artifact_ids=open_ids),
+            f"FINISH: stop now; {len(open_ids)} artifact(s) without a PASS on every checked constraint"
+            + (f" ({', '.join(open_ids[:8])}{', ...' if len(open_ids) > 8 else ''})" if open_ids else ""),
+            commit=lambda routes=spent: self._note_spent(routes),
+        ))
+        return out
+
+
+class VerificationRuleController(_VerificationPolicyBase):
+    """Rule-based ``ControllerPolicy`` for the document episode: the first
+    candidate, re-reading the store's live evidence and staleness every step:
+
+    1. The executor is suspended (budget/action cap) -> FINISH.
+    2. A drafted section is stale (a section it read changed) -> redraft it
+       (PATCH on the SECTION), at most ``max_redrafts_per_section`` times.
+    3. An artifact has a checked constraint without a live verdict -> CHECK
+       it, one family at a time; an artifact version is never checked twice
+       for the same family (a check that could not run leaves the item
+       unresolved, it is not retried forever).
+    4. A live verdict the shared routing can act on -> PATCH the routed
+       block, unless that (family, block) repair budget is spent (then the
+       budget event is recorded and the FAIL stays unresolved).
+    5. Nothing left to do -> FINISH, ``resolved`` only if every checked
+       constraint has a live PASS.
+    """
+
+    def decide(self, state: ControllerState, store: ArtifactGraphStore, tool_executor: ToolExecutor) -> ToolCall:
+        chosen = self.candidates(store, tool_executor)[0]
+        chosen.commit()
+        return chosen.call
+
+
+LLM_CONTROLLER_SYSTEM_PROMPT = """You are the verification controller of a document-generation pipeline. The first draft of the document is written. Your job is to get a verdict for every checked constraint of every block and section, to repair what fails, and to stop when nothing useful is left to do.
+
+Each step you choose ONE action from a numbered list of the actions possible right now. What a check covers and how a repair is carried out are fixed; you choose only what to do next and when to stop.
+
+What the actions do:
+- CHECK runs the verifier on one artifact version for one family ("math" = the calculations declared in a block, "dependency" = a section's citation/reuse obligations). A version is checked at most once per family.
+- REPAIR changes the named block in the way its failure was routed to. Each block has a small repair limit per family. The repaired block gets a new version, which needs a new CHECK before its verdict is known.
+- REDRAFT rewrites a section because a section it read changed. Its blocks get new versions, which need new CHECKs.
+- FINISH ends the episode. Everything without a PASS is reported as unresolved, and a constraint that was never checked is reported as unverified.
+
+Answer with exactly one JSON object and nothing else:
+{"choice": "A<n>", "reason": "<one short sentence>"}"""
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+class _ChoiceProducer:
+    """One "which candidate?" LLM call as a ``Producer``, so the call goes
+    through ``ToolExecutor.run_generation`` (admission, cost charge) like
+    every other generation call. Never raises; an unparseable answer or an
+    id that is not on the list is retried, then reported as FAILED.
+
+    Token usage goes to both sinks: the cost tracker's (``context``, which
+    ``CostTrackingProducer`` replaces with its own) and the run's
+    (``run_usage_sink``), where every other LLM call of the run is counted."""
+
+    def __init__(
+        self, generator: Any, system_prompt: str, user_prompt: str, ids: List[str], max_attempts: int,
+        run_usage_sink: Optional[list] = None,
+    ) -> None:
+        self._generator = generator
+        self._run_usage_sink = run_usage_sink
+        self._system_prompt = system_prompt
+        self._user_prompt = user_prompt
+        self._ids = ids
+        self._max_attempts = max(1, max_attempts)
+        self.attempts = 0
+
+    def produce(self, artifact_id: str, context: Dict[str, Any]) -> ProductionResult:
+        last_error = "no attempts made"
+        for _ in range(self._max_attempts):
+            self.attempts += 1
+            usage: List[dict] = []
+            try:
+                try:
+                    raw = self._generator.generate(
+                        self._system_prompt, self._user_prompt, usage_sink=usage, max_new_tokens=512,
+                    )
+                finally:
+                    for sink in {id(s): s for s in (context.get("usage_sink"), self._run_usage_sink) if s is not None}.values():
+                        sink.extend(usage)
+                payload = json.loads(self._generator.extract_json_block(raw))
+                choice = str(payload.get("choice", "")).strip().upper()
+                if choice not in self._ids:
+                    raise ValueError(f"choice {payload.get('choice')!r} is not one of {self._ids}")
+            except Exception as exc:  # noqa: BLE001 -- a failed call and a bad answer are both routine here
+                last_error = str(exc)
+                continue
+            return ProductionResult(
+                status=ProductionStatus.SUCCESS,
+                artifact=ArtifactRef(artifact_id=artifact_id, kind=ArtifactKind.BLOCK),
+                content=json.dumps({"choice": choice, "reason": str(payload.get("reason", ""))}),
+            )
+        return ProductionResult(status=ProductionStatus.FAILED, error=last_error)
+
+
+class LLMDecisionRecord(BaseModel):
+    """One step of the LLM policy, for the episode report."""
+
+    step: int
+    candidates: int
+    chosen_kind: str
+    chosen: str
+    #: the rule policy's choice for the same state (always candidate A1)
+    rule_kind: str
+    same_as_rule: bool
+    #: "llm" (answered), "single_candidate" (no call: only one action was
+    #: possible), "fallback" (no usable answer: the rule's choice was taken)
+    source: str
+    reason: str = ""
+    error: Optional[str] = None
+
+
+class VerificationLLMController(_VerificationPolicyBase):
+    """LLM ``ControllerPolicy`` for the document episode: the model picks
+    one of the rule policy's candidates (the same list, in the same order;
+    A1 is the rule's own choice). Nothing about a check or a repair is the
+    model's to construct, so the shared checker, routing and repair
+    execution stay in force; the model decides only the order and when to
+    stop.
+
+    - One candidate (FINISH alone, e.g. when suspended) -> no LLM call.
+    - The call goes through ``tool_executor.run_generation`` (admission and
+      cost on the episode's ledger; tokens on the run's usage sink).
+    - No usable answer after ``max_attempts`` -> the rule's choice, recorded
+      as a fallback (the episode never stops just because a call failed).
+    """
+
+    def __init__(
+        self,
+        runtime: MathVerificationRuntime,
+        routes: Dict[str, RepairRoute],
+        generator: Any,
+        *,
+        max_redrafts_per_section: int = 2,
+        max_attempts: int = 2,
+        model_name: str = "unknown",
+        usage_sink: Optional[list] = None,
+        history_steps: int = 6,
+    ) -> None:
+        super().__init__(runtime, routes, max_redrafts_per_section=max_redrafts_per_section)
+        self._generator = generator
+        self._max_attempts = max_attempts
+        self._model_name = model_name
+        self._usage_sink = usage_sink
+        self._history_steps = history_steps
+        self.decisions: List[LLMDecisionRecord] = []
+
+    def decide(self, state: ControllerState, store: ArtifactGraphStore, tool_executor: ToolExecutor) -> ToolCall:
+        options = self.candidates(store, tool_executor)
+        rule_pick = options[0]
+        if len(options) == 1:
+            return self._take(state, options, rule_pick, rule_pick, "single_candidate")
+
+        ids = [f"A{i + 1}" for i in range(len(options))]
+        producer = _ChoiceProducer(
+            self._generator, LLM_CONTROLLER_SYSTEM_PROMPT, self.user_prompt(state, store, options),
+            ids, self._max_attempts, run_usage_sink=self._usage_sink,
+        )
+        observation = tool_executor.run_generation(
+            producer, "controller_decision", {},
+            model_name=self._model_name, stage="llm_controller_decision",
+        )
+        error: Optional[str] = None
+        if not observation.ok:
+            error = observation.error.message if observation.error is not None else "rejected"
+        else:
+            production = observation.output.production
+            if production.status == ProductionStatus.SUCCESS and production.content:
+                answer = json.loads(production.content)
+                chosen = options[ids.index(answer["choice"])]
+                return self._take(state, options, chosen, rule_pick, "llm", reason=answer.get("reason", ""))
+            error = production.error
+        return self._take(state, options, rule_pick, rule_pick, "fallback", error=error)
+
+    def _take(
+        self, state: ControllerState, options: List[CandidateAction], chosen: CandidateAction,
+        rule_pick: CandidateAction, source: str, *, reason: str = "", error: Optional[str] = None,
+    ) -> ToolCall:
+        chosen.commit()
+        self.decisions.append(LLMDecisionRecord(
+            step=state.step_count, candidates=len(options), chosen_kind=chosen.kind, chosen=chosen.label,
+            rule_kind=rule_pick.kind, same_as_rule=chosen is rule_pick, source=source,
+            reason=_clip(reason, 300), error=_clip(error, 300) if error else None,
+        ))
+        return chosen.call
+
+    def user_prompt(self, state: ControllerState, store: ArtifactGraphStore, options: List[CandidateAction]) -> str:
+        counts = {"PASS": 0, "FAIL": 0, "UNKNOWN": 0, "no verdict yet": 0}
+        problems: List[str] = []
+        for ref in self.check_order(store):
+            live = {e.constraint_id: e for e in store.live_evidence(ref.artifact_id)}
+            for constraint in self._runtime.checked_constraints(ref):
+                item = live.get(constraint.constraint_id)
+                if item is None:
+                    counts["no verdict yet"] += 1
+                    continue
+                counts[item.outcome.value.upper()] = counts.get(item.outcome.value.upper(), 0) + 1
+                if item.outcome != CheckOutcome.PASS:
+                    route = self._runtime.route_for(item)
+                    repairs = (
+                        f"; repairs spent on {route.block_id}: {self._runtime.repairs_spent(route)} of "
+                        f"{self._runtime.max_repair_rounds}" if route is not None
+                        else "; no repair can be routed for it"
+                    )
+                    problems.append(
+                        f"- {ref.artifact_id} (v{ref.version}) {item.constraint_id}: {item.outcome.value.upper()} -- "
+                        f"{_clip(item.detail, 240)}{repairs}"
+                    )
+        stale = [s for s in self._sections(store) if store.is_stale(s)]
+        history = [
+            f"- step {r.step_index}: {r.call_summary} -> "
+            + ("ok" if r.ok else f"error={r.error_code.value if r.error_code else '?'}")
+            + (f" | {_clip(r.detail, 200)}" if r.detail else "")
+            for r in state.history[-self._history_steps:]
+        ] or ["(no steps yet)"]
+        lines = [
+            f"Sections (plan order): {', '.join(self._sections(store))}",
+            f"Stale sections: {', '.join(stale) if stale else 'none'}",
+            "Checked constraints: " + ", ".join(f"{k} {v}" for k, v in counts.items()),
+            "Constraints whose verdict is not PASS:",
+            *(problems or ["(none)"]),
+            "Recent steps:",
+            *history,
+            "",
+            "Possible actions now (exactly one will be carried out as described):",
+            *(f"A{i + 1}. {option.label}" for i, option in enumerate(options)),
+            "",
+            'Answer with one JSON object: {"choice": "A<n>", "reason": "<one short sentence>"}',
+        ]
+        return "\n".join(lines)
 
 
 class ControllerEpisodeReport(BaseModel):
@@ -266,6 +561,12 @@ class ControllerEpisodeReport(BaseModel):
     registered_checks: int = 0
     checks_with_live_verdict: int = 0
     history: List[str] = Field(default_factory=list)
+    #: "rule" or "llm"; for "llm", the per-step decisions and their counts
+    #: (by source: llm / single_candidate / fallback, and how many LLM
+    #: answers differ from the rule's choice for the same state)
+    policy: str = "rule"
+    llm_decision_counts: Dict[str, int] = Field(default_factory=dict)
+    llm_decisions: List[LLMDecisionRecord] = Field(default_factory=list)
 
 
 class ControllerModeRunner:
@@ -283,8 +584,20 @@ class ControllerModeRunner:
         repeat_threshold: int = 4,
         budget: Optional[Budget] = None,
         max_actions: int = 10**6,
+        policy: str = "rule",
+        generator: Any = None,
+        model_name: str = "unknown",
+        llm_max_attempts: int = 2,
     ) -> None:
+        if policy not in ("rule", "llm"):
+            raise ValueError(f"controller policy must be 'rule' or 'llm', got {policy!r}")
+        if policy == "llm" and generator is None:
+            raise ValueError("the llm controller policy needs a generator")
         self.runtime = runtime
+        self.policy = policy
+        self._generator = generator
+        self._model_name = model_name
+        self._llm_max_attempts = llm_max_attempts
         self._max_steps = max_steps
         self._max_redrafts = max_redrafts_per_section
         self._repeat_threshold = repeat_threshold
@@ -307,9 +620,17 @@ class ControllerModeRunner:
             return store.add_version(DOCUMENT_ARTIFACT_ID, ArtifactKind.DOCUMENT, content=content, produced_by="mirror").ref
         return latest.ref
 
-    def build(self, routes: Optional[Dict[str, RepairRoute]] = None) -> Tuple[ControllerRuntime, VerificationRuleController]:
+    def build(self, routes: Optional[Dict[str, RepairRoute]] = None) -> Tuple[ControllerRuntime, _VerificationPolicyBase]:
         routes = {} if routes is None else routes
-        policy = VerificationRuleController(self.runtime, routes, max_redrafts_per_section=self._max_redrafts)
+        policy: _VerificationPolicyBase
+        if self.policy == "llm":
+            policy = VerificationLLMController(
+                self.runtime, routes, self._generator,
+                max_redrafts_per_section=self._max_redrafts, max_attempts=self._llm_max_attempts,
+                model_name=self._model_name, usage_sink=self.runtime._usage_sink,
+            )
+        else:
+            policy = VerificationRuleController(self.runtime, routes, max_redrafts_per_section=self._max_redrafts)
         controller = ControllerRuntime(
             self.runtime.store,
             policy,
@@ -335,7 +656,7 @@ class ControllerModeRunner:
         return self._report(label, final, policy, start)
 
     def _report(
-        self, label: str, final: ControllerState, policy: VerificationRuleController, start: int
+        self, label: str, final: ControllerState, policy: _VerificationPolicyBase, start: int
     ) -> ControllerEpisodeReport:
         store = self.runtime.store
         self.runtime.absorb_tool_log(start)
@@ -359,17 +680,30 @@ class ControllerModeRunner:
             registered_checks=registered,
             checks_with_live_verdict=with_verdict,
             history=[r.call_summary for r in final.history],
+            policy=self.policy,
         )
+        if isinstance(policy, VerificationLLMController):
+            counts: Dict[str, int] = {}
+            for record in policy.decisions:
+                counts[record.source] = counts.get(record.source, 0) + 1
+                if record.source == "llm" and not record.same_as_rule:
+                    counts["llm_differs_from_rule"] = counts.get("llm_differs_from_rule", 0) + 1
+            report.llm_decision_counts = counts
+            report.llm_decisions = list(policy.decisions)
         self.reports.append(report)
         return report
 
 
 __all__ = [
+    "CandidateAction",
     "ControllerEpisodeReport",
     "ControllerModeRunner",
     "DOCUMENT_ARTIFACT_ID",
+    "LLM_CONTROLLER_SYSTEM_PROMPT",
+    "LLMDecisionRecord",
     "RoutedBlockRepairProducer",
     "RuntimeConstraintProvider",
     "SectionRedraftProducer",
+    "VerificationLLMController",
     "VerificationRuleController",
 ]

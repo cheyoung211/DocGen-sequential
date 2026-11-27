@@ -210,3 +210,57 @@ no_trigger arm(계산 검사 꺼짐, 인용 검사 켜짐): 완료 8/8, episode 
   두 모드의 **실제 차이**이고, 빠뜨린 검사가 아니다.
 - 남은 FAIL 5개는 지난 pilot들과 같은 성격이다. 추출 agent의 오독을 재선언으로 바로잡지 못한 경우다. 본문은 바뀌지 않았다.
 - 반복 감시 항목(수리가 본문을 바꾼 횟수)은 두 모드 모두 0이다.
+
+## 9. 라운드 2: LLM controller policy (2026-11-27)
+
+### 9.1 사용자 결정
+
+- 초안 작성 중에 멈춘 run(§8의 r2 금융): **검사 episode를 돌리지 않는다.** 그때까지 쓰인 섹션은 "최신 버전 미검증"으로
+  보고되는 지금 동작을 유지한다.
+- LLM controller는 §2.3 방식으로 한다. 규칙 policy가 매 단계 가능한 action 후보를 나열하고, LLM이 그중 하나를 고른다.
+
+### 9.2 설계
+
+- **후보 목록은 하나다.** `_VerificationPolicyBase.candidates(store, executor)`가 규칙 policy의 우선순위 순서로 후보를 낸다.
+  1. 정지 상태 → FINISH 하나만
+  2. stale 섹션 재작성(섹션마다 상한 2회)
+  3. 판정이 없는 검사(artifact 버전과 family마다 한 번)
+  4. 수리 상한이 남은, 라우팅된 수리(블록마다 하나)
+  5. FINISH. 다른 후보가 남아 있는데 고르면 사유는 `stopped_with_pending_actions`이다.
+- `VerificationRuleController`는 첫 후보(A1)를 고른다. 리팩터 전과 같은 동작이고, 기존 11개 테스트가 그대로 통과한다.
+- `VerificationLLMController`는 같은 목록을 A1, A2, ... 로 보여 주고 `{"choice": "A<n>", "reason": ...}`를 받는다.
+  - LLM이 정하는 것은 **순서와 멈출 시점**뿐이다. 검사 범위, 수리 대상과 방식(재선언, 블록 수정), 수리 상한은 공유 경로가 정한다.
+  - 후보가 하나뿐이면 LLM을 부르지 않는다(`single_candidate`).
+  - 응답을 못 쓰면 다시 묻는다(`max_attempts=2`). 형식 오류이거나 목록에 없는 id인 경우다. 그래도 안 되면 규칙의 선택(A1)을
+    따르고 `fallback`으로 센다. LLM 호출이 실패해도 episode는 멈추지 않는다.
+  - prompt에 들어가는 것:
+    - 섹션 순서, stale 섹션
+    - 검사된 제약 집계(PASS/FAIL/UNKNOWN/판정 없음)
+    - PASS가 아닌 판정 각각: 검사기 메시지, 그 블록에 쓴 수리 횟수/상한
+    - 최근 6단계
+    - 후보 목록
+  - A1이 언제나 규칙의 선택이므로 위치 편향이 있을 수 있다. 그래서 "규칙과 다른 선택"(`llm_differs_from_rule`)을 따로 센다.
+- 비용: LLM 호출은 `tool_executor.run_generation`을 거친다. 실행기의 허가 검사를 받고, 비용 기록(stage
+  `llm_controller_decision`)이 episode 장부에 남는다. 토큰은 run의 `usage_sink`에도 들어가므로 pilot의 LLM 호출·토큰
+  집계에 포함된다. 결정 호출도 실행기의 action 수에 들어간다(`max_actions` 상한에 같이 걸린다).
+- controller 모델은 작성 agent와 같은 client(`text_model`)다.
+- 기록:
+  - run 기록에 `controller_policy`를 남긴다. controller 모드일 때만 값이 있다.
+  - episode report에는 `policy`, `llm_decision_counts`(llm / single_candidate / fallback / llm_differs_from_rule),
+    `llm_decisions`(단계별 선택, 규칙의 선택, 이유, 오류)가 들어간다.
+- 실행: `--execution-mode controller --controller-policy llm`. 기본값은 `rule`이다.
+
+### 9.3 테스트
+
+`test/test_controller_llm_policy.py` (9개)
+- 매번 A1을 고르면 규칙 episode와 history, 판정, 수리, 검사 수가 같다. 마지막 FINISH 단계는 호출 없이 처리된다.
+- 처음부터 FINISH를 고르면 그대로 끝난다(`stopped_with_pending_actions`). 실행되지 않은 검사가 registered 1 / 판정 0으로
+  드러난다.
+- A2를 고르면 두 번째 블록을 먼저 검사한다. 규칙과 다른 선택으로 기록된다.
+- 형식 오류와 목록에 없는 id가 오면 규칙의 선택으로 진행하고 `fallback`으로 센다. 오류 메시지가 남는다.
+- 호출마다 비용 기록이 남고, 토큰이 run의 usage sink에 들어간다.
+- prompt에 후보, FAIL 메시지, 수리 횟수, 최근 단계가 들어간다.
+- pipeline 경로: run 기록의 `controller_policy`와 episode의 결정 집계가 남는다. legacy run에는 policy가 없다.
+
+변이 검사 3개 모두 잡힌다: LLM 선택 무시, 선택하지 않은 후보 commit, 후보 하나일 때도 호출.
+전체: 1498 통과 / 50 실패. 실패 50개는 기존 기준선 목록과 같다.

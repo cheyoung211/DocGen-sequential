@@ -1037,6 +1037,14 @@ class MathVerificationRuntime:
     def repair_budget_left(self, route: RepairRoute) -> bool:
         return self._repairs_per_block.get((route.family, route.section_id, route.block_id), 0) < self._max_repair_rounds
 
+    def repairs_spent(self, route: RepairRoute) -> int:
+        """Repairs already spent on this route's (family, block)."""
+        return self._repairs_per_block.get((route.family, route.section_id, route.block_id), 0)
+
+    @property
+    def max_repair_rounds(self) -> int:
+        return self._max_repair_rounds
+
     def note_repair_budget_spent(self, route: RepairRoute) -> None:
         self._note_if_budget_spent(route)
 

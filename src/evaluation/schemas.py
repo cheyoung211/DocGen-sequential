@@ -312,6 +312,9 @@ class AdditionalVerifierRunMetadata(BaseModel):
     #: I1: "legacy" (the runtime's fixed loops decide checking/repair) or
     #: "controller" (a LangGraph controller episode decides); None before I1
     execution_mode: Optional[str] = None
+    #: controller mode: "rule" (first candidate each step) or "llm" (the text
+    #: model picks among the same candidates); None otherwise
+    controller_policy: Optional[str] = None
     #: controller mode: one report per episode (steps, actions, finish
     #: reason, unresolved artifacts, registered vs live-verdict checks)
     controller_episodes: Optional[List[Dict[str, Any]]] = None
