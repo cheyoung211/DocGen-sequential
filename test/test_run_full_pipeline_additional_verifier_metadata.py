@@ -176,5 +176,32 @@ class BuildRunResultAdditionalVerifierMetadataTest(unittest.TestCase):
         self.assertEqual(metadata.assembler_enabled_validators_snapshot, {})
 
 
+class CalcDeclarationModeMetadataTest(unittest.TestCase):
+    """2026-11-27: the writer prompt differs by calc_declaration_mode, and the
+    extract mode adds an extractor prompt -- both must show in the hash and
+    the mode must be recorded, or two runs with different prompts would
+    read as the same configuration."""
+
+    def test_the_hash_follows_the_mode(self) -> None:
+        self.assertEqual(rfp._text_agent_prompt_hash("inline"), rfp._text_agent_prompt_hash())
+        self.assertNotEqual(rfp._text_agent_prompt_hash("extract"), rfp._text_agent_prompt_hash("inline"))
+
+    def test_the_run_result_records_the_mode_and_its_hash(self) -> None:
+        result = rfp._build_run_result(
+            request_id="test_run_mode", status="success", error=None,
+            event_logger=EventLogger(run_id="test_run_mode"), start_time=None, token_usage_records=None,
+            benchmark_item=None, producer_models={}, project_dir=REPO_ROOT, calc_declaration_mode="extract",
+        )
+        metadata = result.additional_verifier_metadata
+        self.assertEqual(metadata.calc_declaration_mode, "extract")
+        self.assertEqual(metadata.text_agent_prompt_hash, rfp._text_agent_prompt_hash("extract"))
+
+    def test_the_cli_pipeline_defaults_to_extract(self) -> None:
+        import inspect
+
+        default = inspect.signature(rfp.DocGenPipeline.__init__).parameters["calc_declaration_mode"].default
+        self.assertEqual(default, "extract")
+
+
 if __name__ == "__main__":
     unittest.main()

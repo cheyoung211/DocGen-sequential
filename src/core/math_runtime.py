@@ -182,7 +182,8 @@ class UnresolvedItem(BaseModel):
     ``shared_value_unknown``, ``shared_value_not_checked``,
     ``repair_not_carried_out``, ``repair_budget_exhausted``,
     ``check_not_executed``, ``latest_version_unverified``,
-    ``math_claims_dropped``, ``reuse_source_unverified`` (math family), and
+    ``math_claims_dropped``, ``math_extraction_failed``,
+    ``reuse_source_unverified`` (math family), and
     ``reference_fail``, ``reference_unknown``, ``order_fail``,
     ``order_unknown``, ``dependency_unmapped`` (dependency family)."""
 
@@ -217,6 +218,9 @@ class MathVerificationSummary(BaseModel):
     #: numbers are unverified (``math_claims_dropped`` in ``unresolved``)
     blocks_with_dropped_claims: int = 0
     claims_dropped: int = 0
+    #: extract mode: blocks the calculation extractor never answered usably
+    #: (``math_extraction_failed`` in ``unresolved``)
+    blocks_extraction_failed: int = 0
     repairs_attempted: int = 0
     #: repairs whose next verdict on the triggering constraint was PASS
     repairs_succeeded: int = 0
@@ -1152,6 +1156,18 @@ class MathVerificationRuntime:
                                 "the block's declared calculations could not be rendered on the last drafting "
                                 "attempt and were dropped so the document could be generated; its numbers are "
                                 f"unverified ({dropped.get('reason', '')[:300]})"
+                            ),
+                        )
+                    )
+                extraction = block.metadata.get("math_extraction") if isinstance(block.metadata, dict) else None
+                if isinstance(extraction, dict) and extraction.get("status") == "failed":
+                    out.blocks_extraction_failed += 1
+                    unresolved.append(
+                        UnresolvedItem(
+                            kind="math_extraction_failed", artifact_id=block.block_id,
+                            detail=(
+                                "the calculation extractor gave no usable answer for this block, so whether it "
+                                f"states any calculation is unknown ({str(extraction.get('reason', ''))[:300]})"
                             ),
                         )
                     )

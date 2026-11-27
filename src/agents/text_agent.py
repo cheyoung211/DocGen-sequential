@@ -34,6 +34,7 @@ from src.common.state import DocumentGraph, LayoutBlock, LayoutBlockKind, NodeSt
 from src.core.math_declarations import (
     MathDeclarationError,
     RenderedCalculations,
+    accept_extracted_calculations,
     format_rendered_number,
     drop_declarations,
     patch_claim,
@@ -541,6 +542,57 @@ do not call or request unlisted tools.
 block declares nothing.
 """
 
+#: ``calc_declaration_mode="extract"`` (user decision 2026-11-27): the writer
+#: no longer declares calculations or writes placeholders -- a separate
+#: extraction call does (``TextAgent._extract_calculations``). The writer's
+#: prompt keeps only the number-format rules the deterministic acceptance
+#: needs (``math_declarations.accept_extracted_calculations``: a plain literal
+#: under each placeholder, a result that ends at a space/punctuation).
+_INLINE_CALCULATIONS_SECTION = SYSTEM_PROMPT[SYSTEM_PROMPT.index("<Calculations>"):SYSTEM_PROMPT.index("<Shared values>")]
+_EXTRACT_NUMBERS_SECTION = r"""<Numbers>
+- Write every number as plain digits: no thousands separators (1250000, not
+  1,250,000 or 1{,}250{,}000) and no exponent notation.
+- Write a computed percentage as "<number> percent" (for example "25
+  percent"), not "25\%".
+- When a block states a computed number (a sum, mean, product, difference,
+  ratio, percentage, percentage change, or power), also show the numbers it
+  is computed from in the same block.
+
+"""
+_INLINE_SCHEMA_CLAIMS = (
+    '      "math_claims": [\n'
+    '        {"claim_id": "tot", "operation": "sum", "operands": [12, 15, 8], "result": 35, "decimals": null}\n'
+    '      ],\n'
+)
+_INLINE_OPTIONAL_NOTE = "`math_claims` and `shared_values` are optional; omit them (or use []) when a\nblock declares nothing."
+assert _INLINE_SCHEMA_CLAIMS in SYSTEM_PROMPT and _INLINE_OPTIONAL_NOTE in SYSTEM_PROMPT
+EXTRACT_MODE_SYSTEM_PROMPT = (
+    SYSTEM_PROMPT.replace(_INLINE_CALCULATIONS_SECTION, _EXTRACT_NUMBERS_SECTION)
+    .replace(_INLINE_SCHEMA_CLAIMS, "")
+    .replace(_INLINE_OPTIONAL_NOTE, "`shared_values` is optional; omit it (or use []) when a block declares nothing.")
+)
+
+CALC_DECLARATION_MODES = ("inline", "extract")
+
+#: In extract mode the writer declares nothing, so the inline hints that talk
+#: about `math_claims`/placeholders would be wrong advice.
+EXTRACT_MODE_REMEDIATION_HINTS: Dict[str, str] = {
+    "math_claim": (
+        "Do not write [[calc:...]] placeholders or `math_claims`; write every number as plain digits "
+        "(no thousands separators) and a computed percentage as '<number> percent'."
+    ),
+    "math_recompute": (
+        "The verifier recomputed a calculation this block states and it does not match. Correct the stated "
+        "numbers so the calculation is right, keep the rest of the block, and write numbers as plain digits."
+    ),
+}
+
+CALC_EXTRACTION_SYSTEM_PROMPT = (
+    "You find the calculations stated in finished document text and annotate them. You never change the text: "
+    "you only replace the digits of the numbers that belong to a calculation by placeholders. Answer with one "
+    "JSON object only."
+)
+
 #: Claim-level math repair (``TextAgent.repair_claim``): the model returns one
 #: corrected declaration, never text.
 CLAIM_REPAIR_SYSTEM_PROMPT = (
@@ -669,7 +721,16 @@ class TextAgent:
         self,
         llm_client: Optional[LLMClient] = None,
         enabled_validators: Optional[Dict[str, bool]] = None,
+        calc_declaration_mode: str = "inline",
     ) -> None:
+        if calc_declaration_mode not in CALC_DECLARATION_MODES:
+            raise ValueError(
+                f"calc_declaration_mode must be one of {CALC_DECLARATION_MODES}, got {calc_declaration_mode!r}"
+            )
+        #: "inline": the writer declares math_claims with placeholders (B4).
+        #: "extract": the writer writes plain text and a separate call
+        #: declares the calculations (user decision 2026-11-27).
+        self.calc_declaration_mode = calc_declaration_mode
         self.llm = llm_client or LLMClient()
         unknown = set(enabled_validators or {}) - set(DEFAULT_ENABLED_VALIDATORS)
         if unknown:
@@ -681,6 +742,16 @@ class TextAgent:
             **DEFAULT_ENABLED_VALIDATORS,
             **(enabled_validators or {}),
         }
+
+    def _remediation_hint(self, code: str) -> str:
+        if self.calc_declaration_mode == "extract" and code in EXTRACT_MODE_REMEDIATION_HINTS:
+            return EXTRACT_MODE_REMEDIATION_HINTS[code]
+        return REMEDIATION_HINTS.get(code, "Fix this specific problem.")
+
+    @property
+    def system_prompt(self) -> str:
+        """The writer's system prompt actually used in this mode."""
+        return EXTRACT_MODE_SYSTEM_PROMPT if self.calc_declaration_mode == "extract" else SYSTEM_PROMPT
 
     def process_node(
         self,
@@ -1040,6 +1111,162 @@ class TextAgent:
             "keep its value."
         )
 
+    def _extract_calculations(
+        self,
+        node_id: str,
+        blocks: List[ContentBlock],
+        sections_dir: Path,
+        usage_sink: Optional[list],
+        max_attempts: int = 2,
+    ) -> None:
+        """Extract mode (user decision 2026-11-27): declare the calculations
+        of freshly written blocks in a separate call, without touching the
+        text. One call covers every block of the section that contains a
+        digit; blocks whose answer was refused are asked again (with the
+        reasons) up to ``max_attempts``.
+
+        Acceptance is deterministic (``accept_extracted_calculations``): a
+        claim is kept only when its annotation reproduces the block text
+        exactly. Per block, the attempt with the most accepted claims wins.
+        Then, in ``block.metadata``:
+
+        - ``math_extraction``: status (``ok``/``failed``), attempts, counts;
+        - ``math_claims_dropped`` (same key and meaning as the generation
+          fallback): claims the extractor declared but that could not be
+          anchored -- their numbers are unverified and the math summary
+          lists them as unresolved.
+
+        A block with no answer at all after every attempt is ``failed`` --
+        the summary lists it as ``math_extraction_failed``, never as a block
+        without calculations."""
+        candidates = [b for b in blocks if b.block_id and re.search(r"\d", b.content)]
+        if not candidates:
+            return
+        pending: Dict[str, ContentBlock] = {b.block_id: b for b in candidates}
+        feedback: Dict[str, str] = {}
+        best: Dict[str, tuple] = {}  # block_id -> (ExtractedCalculations, declared claims, attempt)
+        last_error: Optional[str] = None
+        attempts_used = 0
+        for attempt in range(1, max_attempts + 1):
+            if not pending:
+                break
+            attempts_used = attempt
+            raw_response: Optional[str] = None
+            try:
+                raw_response = self.llm.generate(
+                    system_prompt=CALC_EXTRACTION_SYSTEM_PROMPT,
+                    user_prompt=self._calc_extraction_prompt(list(pending.values()), feedback),
+                    temperature=0.0,
+                    max_new_tokens=4096,
+                    usage_sink=usage_sink,
+                )
+                data = json.loads(self.llm.extract_json_block(raw_response))
+                answers = {
+                    a.get("block_id"): a
+                    for a in (data.get("blocks") if isinstance(data, dict) else None) or []
+                    if isinstance(a, dict)
+                }
+            except Exception as exc:  # noqa: BLE001 -- the whole call failed; retry every pending block
+                last_error = f"{type(exc).__name__}: {exc}"
+                print(f"[TextAgent] Calculation extraction attempt {attempt}/{max_attempts} for '{node_id}' failed: {last_error}")
+                self._persist_failed_attempt(
+                    sections_dir, node_id, attempt=attempt, error_message=f"calculation extraction: {last_error}",
+                    failing_blocks=list(pending.values()), raw_response=raw_response,
+                )
+                continue
+            for block_id, block in list(pending.items()):
+                answer = answers.get(block_id)
+                if answer is None:
+                    feedback[block_id] = "your answer had no entry for this block"
+                    continue
+                try:
+                    declared = [DeclaredCalculation.model_validate(c) for c in answer.get("math_claims") or []]
+                except Exception as exc:  # noqa: BLE001 -- a malformed claim is fed back
+                    feedback[block_id] = f"invalid math_claims: {exc}"
+                    continue
+                annotated = answer.get("annotated_content")
+                if annotated is None and not declared:
+                    annotated = block.content
+                start = time.perf_counter()
+                result = accept_extracted_calculations(block.content, str(annotated or ""), declared)
+                latency_s = time.perf_counter() - start
+                errors = [MathDeclarationError(claim_id=cid, message=why) for cid, why in result.rejected.items()]
+                if result.error and not result.rejected:
+                    errors.append(MathDeclarationError(message=result.error))
+                persist_math_declaration_pass(
+                    sections_dir, node_id, phase="extraction", block_id=block_id, original_content=block.content,
+                    result=RenderedCalculations(content=block.content, claims=result.claims, errors=errors),
+                    latency_s=latency_s,
+                )
+                previous = best.get(block_id)
+                if previous is None or len(result.claims) > len(previous[0].claims):
+                    best[block_id] = (result, declared, attempt)
+                if errors:
+                    feedback[block_id] = "; ".join(
+                        (f"claim '{e.claim_id}': " if e.claim_id else "") + e.message for e in errors
+                    )
+                else:
+                    pending.pop(block_id)
+                    feedback.pop(block_id, None)
+
+        for block in candidates:
+            chosen = best.get(block.block_id)
+            if chosen is None:
+                block.math_claims = []
+                block.metadata = {
+                    **block.metadata,
+                    "math_extraction": {
+                        "status": "failed", "attempts": attempts_used,
+                        "reason": feedback.get(block.block_id) or last_error or "no answer",
+                    },
+                }
+                continue
+            result, declared, attempt = chosen
+            block.math_claims = result.claims
+            metadata = {
+                **block.metadata,
+                "math_extraction": {
+                    "status": "ok", "attempts": attempts_used, "chosen_attempt": attempt,
+                    "accepted": len(result.claims), "rejected": len(result.rejected),
+                },
+            }
+            if result.rejected:
+                metadata["math_claims_dropped"] = {
+                    "reason": "extraction: " + "; ".join(f"claim '{cid}': {why}" for cid, why in result.rejected.items()),
+                    "claims": [c.model_dump() for c in declared if c.claim_id in result.rejected],
+                }
+            block.metadata = metadata
+
+    @staticmethod
+    def _calc_extraction_prompt(blocks: List[ContentBlock], feedback: Dict[str, str]) -> str:
+        shown = [{"block_id": b.block_id, "content": b.content} for b in blocks]
+        notes = [f"- {bid}: {why}" for bid, why in feedback.items() if any(b.block_id == bid for b in blocks)]
+        return (
+            "Find every COMPUTED number in the blocks below: a number the text presents as the result of a sum, "
+            "mean, product, difference, ratio, percentage, percentage change, or power of other numbers that also "
+            "appear in the same block. Given data, definitions, years, counts and labels are not calculations.\n\n"
+            "For each calculation declare a claim {\"claim_id\": \"<lowercase letters/digits/_>\", \"operation\": "
+            "\"sum\" | \"mean\" | \"product\" | \"difference\" | \"ratio\" | \"percentage\" | \"percentage_change\" "
+            "| \"power\", \"operands\": [numbers], \"result\": number, \"decimals\": digits after the decimal point "
+            "as shown, or null}. `ratio` is a/b, `percentage` is a/b*100, `percentage_change` is (new-old)/old*100 "
+            "with operands [old, new], `power` has operands [base, exponent], `difference` is the first operand "
+            "minus all the others. Declare the operation the text actually describes, and the numbers EXACTLY as "
+            "the text shows them -- even if the text's arithmetic looks wrong (a verifier checks it later).\n\n"
+            "Then return the block text as `annotated_content`: the SAME text, character for character, except "
+            "that each number of a claim is replaced by a placeholder -- [[calc:<claim_id>]] for the result and "
+            "[[calc:<claim_id>#<i>]] for operand i (from 0). Replace only the digits (and a leading minus sign); "
+            "keep `$`, units, spaces and LaTeX exactly. The result and every operand need a placeholder; an operand "
+            "may instead reuse another claim's placeholder that shows exactly the same number.\n\n"
+            "Do NOT declare a calculation whose result is directly followed by `\\%`, `^`, `_`, `/`, a letter or a "
+            "digit, or whose numbers use thousands separators (1,250,000) -- leave those numbers as they are.\n\n"
+            "Answer: {\"blocks\": [{\"block_id\": \"...\", \"annotated_content\": \"...\", \"math_claims\": "
+            "[...]}]} with one entry per block below; a block with no calculation has \"math_claims\": [] and "
+            "\"annotated_content\": null.\n\n"
+            + ("Your previous answer was refused for these blocks -- fix exactly this:\n" + "\n".join(notes) + "\n\n"
+               if notes else "")
+            + "Blocks:\n" + json.dumps(shown, ensure_ascii=False, indent=1)
+        )
+
     def _run_generation_loop(
         self,
         node: Any,
@@ -1066,6 +1293,9 @@ class TextAgent:
         """
         last_error: Optional[str] = None
         used_tools: List[ToolResponse] = list(initial_used_tools) if initial_used_tools else []
+        # blocks the writer produced in THIS call (not pre-seeded from disk):
+        # the ones the calculation extractor has to read
+        fresh_ids: set = set()
 
         for attempt in range(1, max_attempts + 1):
             pending_layout_blocks = [block for block in layout_blocks if block.id in pending_ids]
@@ -1076,7 +1306,7 @@ class TextAgent:
             raw_response: Optional[str] = None
             try:
                 raw_response = self.llm.generate(
-                    system_prompt=SYSTEM_PROMPT,
+                    system_prompt=self.system_prompt,
                     user_prompt=self._build_prompt_from_node(
                         node,
                         graph,
@@ -1097,6 +1327,7 @@ class TextAgent:
                 used_tools.extend(self._execute_tools(data.get("tool_requests", [])))
                 for block in new_blocks:
                     accepted[block.block_id] = block
+                    fresh_ids.add(block.block_id)
                 pending_ids = set()
                 block_errors = {}
             except SemanticBlockErrors as exc:
@@ -1105,6 +1336,7 @@ class TextAgent:
                 for block in exc.blocks:
                     if block.block_id not in failing_ids:
                         accepted[block.block_id] = block
+                        fresh_ids.add(block.block_id)
                 pending_ids = failing_ids
                 last_error = str(exc)
                 tracker.record_failure(attempt, _classify_generation_error(exc), str(exc))
@@ -1139,6 +1371,10 @@ class TextAgent:
 
             if not pending_ids:
                 ordered_blocks = [accepted[block.id] for block in layout_blocks]
+                if self.calc_declaration_mode == "extract":
+                    self._extract_calculations(
+                        node_id, [b for b in ordered_blocks if b.block_id in fresh_ids], sections_dir, usage_sink,
+                    )
                 output = TextAgentOutput(
                     request_id=request_id,
                     section_id=node_id,
@@ -1487,7 +1723,7 @@ class TextAgent:
             # generic notice covering every possible cause at once.
             hint_lines = [
                 f"- Block '{block_id}': {error}\n"
-                f"  How to fix: {REMEDIATION_HINTS.get(error.code, 'Fix this specific problem.')}"
+                f"  How to fix: {self._remediation_hint(error.code)}"
                 for block_id, error in block_errors.items()
             ]
             retry_notice = (
@@ -1656,6 +1892,11 @@ rather than guessing its content):
         # controls the pure consistency check in _validate_one_block).
         render_errors: Dict[str, SemanticBlockError] = {}
         for content_block, layout_block in zip(blocks, layout_blocks):
+            if self.calc_declaration_mode == "extract":
+                # the writer declares nothing in this mode (the extractor
+                # does, after the section is accepted); a stray placeholder
+                # still fails below, since nothing can render it
+                content_block.math_claims = []
             if not content_block.math_claims and not unrendered_placeholders(content_block.content):
                 continue
             original = content_block.content

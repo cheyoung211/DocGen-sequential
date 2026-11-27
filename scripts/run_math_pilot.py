@@ -76,6 +76,11 @@ DEFAULT_SAMPLE_IDS = (
 )
 
 _DECLARATION_ERROR_CLASSES = (
+    # extract mode (accept_extracted_calculations)
+    ("extraction_text_changed", re.compile(r"annotation changes the text|does not reproduce the original")),
+    ("extraction_value_mismatch", re.compile(r"is declared as .* but the text shows")),
+    ("extraction_no_plain_number", re.compile(r"stands where the original has no plain number")),
+    ("extraction_undeclared_placeholder", re.compile(r"placeholders name undeclared|placeholders were written")),
     ("unsupported_operation", re.compile(r"unsupported operation")),
     ("operand_never_placed", re.compile(r"operand \d+ is never placed")),
     ("result_never_placed", re.compile(r"result is never placed")),
@@ -155,9 +160,13 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
         "blocks_with_dropped_claims": 0, "claims_dropped": 0,
         # claim-level repairs (2026-11-26): proposals accepted / refused by patch_claim
         "claim_repair_accepted": 0, "claim_repair_refused": 0,
+        # extract mode (2026-11-27): one record per block per extraction attempt
+        "extraction_passes": 0, "extraction_passes_clean": 0, "extraction_rejected_claims": 0,
+        "extraction_rejection_reasons": {}, "blocks_extraction_failed": 0, "blocks_extracted": 0,
     }
     operations: Counter = Counter()
     reasons: Counter = Counter()
+    extraction_reasons: Counter = Counter()
     literals_total = literals_covered = 0
 
     digit_runs = anchored_numbers = 0
@@ -172,6 +181,11 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
             declaration["blocks"] += 1
             if block.math_claims:
                 declaration["blocks_with_claims"] += 1
+            extraction = (block.metadata or {}).get("math_extraction")
+            if isinstance(extraction, dict):
+                declaration["blocks_extracted"] += 1
+                if extraction.get("status") == "failed":
+                    declaration["blocks_extraction_failed"] += 1
             dropped = (block.metadata or {}).get("math_claims_dropped")
             if dropped:
                 declaration["blocks_with_dropped_claims"] += 1
@@ -199,6 +213,15 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
         if phase == "claim_repair":
             declaration["claim_repair_accepted" if record.get("rendered") else "claim_repair_refused"] += 1
             continue
+        if phase == "extraction":
+            declaration["extraction_passes"] += 1
+            if record.get("rendered"):
+                declaration["extraction_passes_clean"] += 1
+            for error in record.get("errors", []):
+                if error.get("claim_id"):
+                    declaration["extraction_rejected_claims"] += 1
+                extraction_reasons[classify_declaration_error(str(error.get("message", "")))] += 1
+            continue
         declaration["render_passes"] += 1
         declaration["render_transform_latency_s"] += float(record.get("transform_latency_s") or 0.0)
         if record.get("rendered"):
@@ -208,6 +231,7 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
             for error in record.get("errors", []):
                 reasons[classify_declaration_error(str(error.get("message", "")))] += 1
     declaration["render_rejection_reasons"] = dict(reasons)
+    declaration["extraction_rejection_reasons"] = dict(extraction_reasons)
 
     metadata = run_result.get("additional_verifier_metadata") or {}
     verification = metadata.get("math_verification_summary")
@@ -653,8 +677,10 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         literals = sum(r["numbers"]["standalone_literals"] for r in runs)
         covered = sum(r["numbers"]["covered_by_a_declared_calculation"] for r in runs)
         reasons: Counter = Counter()
+        extraction_reasons: Counter = Counter()
         for d in decl:
             reasons.update(d["render_rejection_reasons"])
+            extraction_reasons.update(d.get("extraction_rejection_reasons", {}))
         passes = total("render_passes")
         summary[arm] = {
             "runs": len(runs),
@@ -670,6 +696,12 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             "claims_dropped": total("claims_dropped"),
             "claim_repair_accepted": total("claim_repair_accepted"),
             "claim_repair_refused": total("claim_repair_refused"),
+            "extraction_passes": total("extraction_passes"),
+            "extraction_passes_clean": total("extraction_passes_clean"),
+            "extraction_rejected_claims": total("extraction_rejected_claims"),
+            "extraction_rejection_reasons": dict(extraction_reasons),
+            "blocks_extracted": total("blocks_extracted"),
+            "blocks_extraction_failed": total("blocks_extraction_failed"),
             "standalone_literals": literals, "covered_literals": covered,
             "coverage": (covered / literals) if literals else None,
             "digit_runs": sum(r["numbers"]["digit_runs"] for r in runs),
@@ -684,7 +716,7 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                     "shared_value_obligations_checked", "shared_value_obligations_without_declarations",
                     "shared_value_pass", "shared_value_fail", "shared_value_unknown",
                     "repairs_attempted", "repairs_succeeded", "repairs_applied", "repairs_routed_upstream",
-                    "checks_executed", "blocks_with_dropped_claims", "claims_dropped",
+                    "checks_executed", "blocks_with_dropped_claims", "claims_dropped", "blocks_extraction_failed",
                 )
             } if verification else None,
             "verified_runs": sum(1 for v in verification if v.get("verified")),
@@ -800,6 +832,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Fix C must_reference/must_precede checks + citation repair, applied identically in BOTH arms "
              "(the arms still differ only in the math trigger). 'off' reproduces the B5-only setting.",
     )
+    parser.add_argument(
+        "--calc-declaration-mode", choices=("extract", "inline"), default="extract",
+        help="extract (default): the writer writes plain text, a separate call declares the calculations; "
+             "inline: the writer declares them with placeholders (the B5/2026-11-26 pilots).",
+    )
     args = parser.parse_args(argv)
 
     out_dir = Path(args.out_dir)
@@ -811,6 +848,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             math_verification_enabled=(arm == "verifier"),
             max_math_repair_rounds=args.max_math_repair_rounds, math_time_budget_s=args.math_time_budget_s,
             dependency_verification_enabled=(args.dependency_verifier == "on"),
+            calc_declaration_mode=args.calc_declaration_mode,
         )
 
     config = {
@@ -818,6 +856,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "arms": list(args.arms), "iterations": args.iterations, "seed": args.seed,
         "max_math_repair_rounds": args.max_math_repair_rounds, "math_time_budget_s": args.math_time_budget_s,
         "dependency_verifier": args.dependency_verifier,
+        "calc_declaration_mode": args.calc_declaration_mode,
     }
     items = load_items(Path(args.dataset), args.ids)
     report = run_pilot(

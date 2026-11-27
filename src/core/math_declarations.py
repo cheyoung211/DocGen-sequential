@@ -645,6 +645,142 @@ def drop_declarations(content: str, claims: List[DeclaredCalculation]) -> Droppe
     return DroppedDeclarations(content=replaced, errors=[])
 
 
+class ExtractedCalculations(BaseModel):
+    """Result of ``accept_extracted_calculations``. ``claims`` are the
+    accepted claims, anchored in the ORIGINAL text (which is never changed);
+    ``rejected`` maps each refused claim id to why."""
+
+    claims: List[DeclaredCalculation] = Field(default_factory=list)
+    rejected: dict = Field(default_factory=dict)
+    #: a reason no claim at all could be considered (the annotation is unusable)
+    error: Optional[str] = None
+
+
+#: What may stand under a placeholder in the original text: one plain number
+#: literal, exactly as ``format_rendered_number`` writes one (no thousands
+#: separator, no exponent).
+_NUMBER_UNDER_PLACEHOLDER = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _align_annotation(original: str, annotated: str) -> tuple:
+    """Map every placeholder of ``annotated`` to the number literal it
+    replaced in ``original``. The annotation must be ``original`` with some
+    number literals replaced by placeholders and NOTHING else changed.
+    Returns ``(surfaces, None)`` -- one original literal per placeholder, in
+    order -- or ``(None, reason)``."""
+    surfaces: List[str] = []
+    pos_o = pos_a = 0
+    for match in PLACEHOLDER_PATTERN.finditer(annotated):
+        literal = annotated[pos_a:match.start()]
+        if not original.startswith(literal, pos_o):
+            return None, "the annotation changes the text " + _first_difference(original[pos_o:], literal, pos_o)
+        pos_o += len(literal)
+        number = _NUMBER_UNDER_PLACEHOLDER.match(original, pos_o)
+        if number is None:
+            return None, (
+                f"{match.group(0)} stands where the original has no plain number: "
+                f"{original[max(0, pos_o - 20):pos_o + 20]!r}"
+            )
+        surfaces.append(number.group(0))
+        pos_o, pos_a = number.end(), match.end()
+    if original[pos_o:] != annotated[pos_a:]:
+        return None, "the annotation changes the text " + _first_difference(original[pos_o:], annotated[pos_a:], pos_o)
+    return surfaces, None
+
+
+def _first_difference(a: str, b: str, base: int = 0) -> str:
+    i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
+    return (
+        f"at offset {base + i}: the original has {a[max(0, i - 20):i + 20]!r}, "
+        f"the annotation gives {b[max(0, i - 20):i + 20]!r}"
+    )
+
+
+def _fill_except(annotated: str, surfaces: List[str], keep: set) -> str:
+    """``annotated`` with every placeholder of a claim not in ``keep`` put
+    back to the original number it replaced."""
+    counter = iter(range(len(surfaces)))
+
+    def fill(match: "re.Match[str]") -> str:
+        index = next(counter)
+        return match.group(0) if match.group(1) in keep else surfaces[index]
+
+    return PLACEHOLDER_PATTERN.sub(fill, annotated)
+
+
+def accept_extracted_calculations(
+    original: str, annotated: str, claims: List[DeclaredCalculation]
+) -> ExtractedCalculations:
+    """Deterministic acceptance of a calculation extractor's answer (user
+    decision 2026-11-27: writing and declaring are separate steps).
+
+    The extractor returns ``annotated`` -- the finished block text with the
+    numbers of each calculation replaced by ``[[calc:...]]`` placeholders --
+    and the claims. First the annotation must be the original with only
+    number literals replaced (``_align_annotation``); otherwise nothing is
+    accepted. Then a claim is accepted only if rendering the annotation
+    with it reproduces ``original`` EXACTLY, every other placeholder being
+    put back to the number it replaced. So an accepted claim's anchors sit
+    on numbers the original really shows, its declared operands/result ARE
+    those numbers, and the text is never changed by this step. All existing
+    render rules apply unchanged (result standalone, every operand placed
+    or shared, ...).
+
+    Claims are tried in order and kept greedily: each is accepted together
+    with the ones already accepted, so a claim whose operand is shown only
+    by a rejected claim's placeholder is rejected too (conservative)."""
+    surfaces, misaligned = _align_annotation(original, annotated)
+    if misaligned is not None:
+        return ExtractedCalculations(rejected={c.claim_id: misaligned for c in claims}, error=misaligned)
+    if not claims:
+        if surfaces:
+            return ExtractedCalculations(error="placeholders were written but no claim was declared")
+        return ExtractedCalculations()
+    seen: set = set()
+    duplicates = {c.claim_id for c in claims if c.claim_id in seen or seen.add(c.claim_id)}
+    if duplicates:
+        reason = f"duplicate claim_id(s) {sorted(duplicates)}"
+        return ExtractedCalculations(rejected={c.claim_id: reason for c in claims}, error=reason)
+    declared_ids = {c.claim_id for c in claims}
+    undeclared = sorted({m.group(1) for m in PLACEHOLDER_PATTERN.finditer(annotated)} - declared_ids)
+    if undeclared:
+        reason = f"placeholders name undeclared claim(s) {undeclared}"
+        return ExtractedCalculations(rejected={c.claim_id: reason for c in claims}, error=reason)
+    kept: List[DeclaredCalculation] = []
+    rejected: dict = {}
+    accepted_claims: List[DeclaredCalculation] = []
+    for claim in claims:
+        invalid = [e.message for e in _validate_claims([claim])]
+        if invalid:
+            rejected[claim.claim_id] = "; ".join(invalid)
+            continue
+        trial = kept + [claim]
+        text = _fill_except(annotated, surfaces, {c.claim_id for c in trial})
+        rendered = render_declared_calculations(text, [c.model_copy(deep=True) for c in trial])
+        if not rendered.rendered:
+            own = [e.message for e in rendered.errors if e.claim_id in (None, claim.claim_id)]
+            rejected[claim.claim_id] = "; ".join(own or [e.message for e in rendered.errors])
+            continue
+        if rendered.content != original:
+            shown = []
+            for match, surface in zip(PLACEHOLDER_PATTERN.finditer(annotated), surfaces):
+                if match.group(1) != claim.claim_id:
+                    continue
+                index = None if match.group(2) is None else int(match.group(2))
+                declared = _rendered_text(claim, index)
+                if declared != surface:
+                    shown.append(f"{match.group(0)} is declared as {declared} but the text shows {surface}")
+            rejected[claim.claim_id] = (
+                ("; ".join(shown) if shown else "the annotation does not reproduce the original text "
+                 + _first_difference(original, rendered.content))
+                + " -- declare exactly the numbers the text shows"
+            )
+            continue
+        kept = trial
+        accepted_claims = rendered.claims
+    return ExtractedCalculations(claims=accepted_claims, rejected=rejected)
+
+
 #: Bumped whenever rendering/anchoring rules change, so a persisted record is
 #: always attributable to the rules that produced it (same convention as
 #: ``MARKDOWN_EMPHASIS_RULE_VERSION``). 1 = initial B4 rules.

@@ -120,13 +120,21 @@ def _git_is_dirty() -> Optional[bool]:
 
 
 @lru_cache(maxsize=1)
-def _text_agent_prompt_hash() -> str:
+def _text_agent_prompt_hash(calc_declaration_mode: str = "inline") -> str:
     """Short content hash of the live ``TextAgent.SYSTEM_PROMPT`` string,
     for ``AdditionalVerifierRunMetadata.text_agent_prompt_hash``.
     Independent of git state entirely -- identifies the prompt actually
     in effect for this run even when ``_git_is_dirty()`` is True (or
     unknown), which ``code_commit`` alone cannot.
     """
+    if calc_declaration_mode == "extract":
+        # the writer prompt of this mode, plus the extractor's own prompt
+        # template (its per-call text depends on the blocks, like the writer's)
+        from src.agents.text_agent import CALC_EXTRACTION_SYSTEM_PROMPT, EXTRACT_MODE_SYSTEM_PROMPT, TextAgent
+
+        template = TextAgent._calc_extraction_prompt([], {})
+        material = EXTRACT_MODE_SYSTEM_PROMPT + "\n\x00" + CALC_EXTRACTION_SYSTEM_PROMPT + "\n\x00" + template
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
     return hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16]
 
 
@@ -173,6 +181,7 @@ def _build_run_result(
     math_verification_summary: Optional[MathVerificationSummary] = None,
     dependency_verifier_enabled: bool = False,
     dependency_verification_summary: Optional[DependencyVerificationSummary] = None,
+    calc_declaration_mode: str = "inline",
 ) -> RunResult:
     """Assemble the full evaluation-layer RunResult for one request.
 
@@ -227,7 +236,8 @@ def _build_run_result(
             ),
             code_commit=_current_code_commit(),
             git_dirty=_git_is_dirty(),
-            text_agent_prompt_hash=_text_agent_prompt_hash(),
+            text_agent_prompt_hash=_text_agent_prompt_hash(calc_declaration_mode),
+            calc_declaration_mode=calc_declaration_mode,
             planner_prompt_hash=_planner_prompt_hash(),
             text_agent_enabled_validators_snapshot=dict(text_agent_enabled_validators or {}),
             planner_enabled_validators_snapshot=dict(planner_enabled_validators or {}),
@@ -269,6 +279,7 @@ def _write_run_log(
     math_verification_summary: Optional[MathVerificationSummary] = None,
     dependency_verifier_enabled: bool = False,
     dependency_verification_summary: Optional[DependencyVerificationSummary] = None,
+    calc_declaration_mode: str = "inline",
 ) -> None:
     """Persist one request's outcome to ``<project_dir>/run_result.json``.
 
@@ -302,6 +313,7 @@ def _write_run_log(
                 math_verification_summary=math_verification_summary,
                 dependency_verifier_enabled=dependency_verifier_enabled,
                 dependency_verification_summary=dependency_verification_summary,
+                calc_declaration_mode=calc_declaration_mode,
             )
             project_dir.mkdir(parents=True, exist_ok=True)
             (project_dir / "run_result.json").write_text(
@@ -466,7 +478,8 @@ class DocGenPipeline:
                  math_verification_enabled: bool = True,
                  max_math_repair_rounds: int = 2,
                  math_time_budget_s: Optional[float] = None,
-                 dependency_verification_enabled: bool = True):
+                 dependency_verification_enabled: bool = True,
+                 calc_declaration_mode: str = "extract"):
 
         # 'none' disables image generation entirely for this run: no image
         # model is loaded, and the planner is instructed (and validated) to
@@ -495,6 +508,7 @@ class DocGenPipeline:
             'text_agent': TextAgent(
                 llm_client=get_client(clients, text_model, seed=seed),
                 enabled_validators=text_agent_enabled_validators,
+                calc_declaration_mode=calc_declaration_mode,
             ),
             'assembler': LatexAssembler(
                 llm_client=get_client(clients, integrator_model, seed=seed),
@@ -627,6 +641,7 @@ class DocGenPipeline:
                 math_verification_summary=_math_summary_for_log(),
                 dependency_verifier_enabled=self.dependency_verification_enabled,
                 dependency_verification_summary=_dependency_summary_for_log(),
+                calc_declaration_mode=self.text_agent.calc_declaration_mode,
             )
 
         # 1. Initialize Shared Document Graph via Planner
@@ -1150,6 +1165,13 @@ def main():
              "context and the dependency-aware drafting order (C2) stay as they are.",
     )
     parser.add_argument(
+        "--calc-declaration-mode", choices=("extract", "inline"), default="extract",
+        help="How calculations are declared for the math verifier. 'extract' (default, 2026-11-27): the "
+             "writer writes plain text and a separate extraction call declares the calculations, accepted "
+             "only if they reproduce the text exactly. 'inline': the writer declares math_claims with "
+             "[[calc:...]] placeholders itself (B4).",
+    )
+    parser.add_argument(
         "--max-math-repair-rounds", type=int, default=2,
         help="Max math-repair attempts PER BLOCK (default 2). A claim still failing afterwards is "
              "reported unresolved in run_result.json / math_verification.json, never counted as verified.",
@@ -1258,6 +1280,7 @@ def main():
         max_math_repair_rounds=args.max_math_repair_rounds,
         math_time_budget_s=args.math_time_budget_s,
         dependency_verification_enabled=not args.disable_dependency_verifier,
+        calc_declaration_mode=args.calc_declaration_mode,
     )
 
     if args.dataset:

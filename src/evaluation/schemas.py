@@ -306,6 +306,9 @@ class AdditionalVerifierRunMetadata(BaseModel):
     code_commit: Optional[str] = None
     git_dirty: Optional[bool] = None
     text_agent_prompt_hash: Optional[str] = None
+    #: "inline" (the writer declares math_claims, B4) or "extract" (a separate
+    #: extraction call does, 2026-11-27); None for runs recorded before it existed
+    calc_declaration_mode: Optional[str] = None
     planner_prompt_hash: Optional[str] = None
     text_agent_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)
     planner_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)
