@@ -113,3 +113,57 @@
 ## 4. 작성과 선언의 분리 — 설계
 
 `docs/av_stage4_calc_extraction.md`.
+
+## 5. 같은 날 두 번째 결정과 구현
+
+| 항목 | 결정 | 구현 |
+|---|---|---|
+| equation 환경 | **`align`만 쓰고 `aligned`는 쓰지 않는다.** 스스로 수식 환경을 여는 명령만 쓴다. §3.3은 이 뜻을 반대로 이해해 `aligned`를 쓰라고 지시했고, 여기서 바로잡았다. | §5.1 |
+| 분리 방식의 계산 FAIL 수리 | **(a)**: 본문은 바꾸지 않는다. 추출 agent가 계산을 다시 선언하게 하고, 그래도 FAIL이면 미해결로 둔다. 같은 문제가 반복되면 사용자에게 알린다. | §5.2 |
+| 기호 유도식의 "버린 claim" | 수치 계산이 아니다. **나중에 해결한다.** 지금은 집계를 바꾸지 않는다. | 미착수 |
+| 섹션 id와 블록 id | **같은 id를 쓰면 안 된다.** 섹션은 `sec_…`, 블록은 `blo_…`로 구별한다. | §5.3 |
+
+### 5.1 `align`만 쓰기
+
+- planner: 유도 과정은 "one complete `align` environment, which opens math mode itself; never `aligned`".
+- TextAgent 표: equation 블록은 수식 본문이거나 스스로 수식을 여는 환경 하나(`align`, `gather`, `multline`,
+  `equation`)다. 여러 줄은 `\begin{align}...\end{align}`으로 쓰고, `aligned`나 `split`은 쓰지 않는다.
+  `forbidden_environment` 안내에도 같은 문장을 넣었다.
+- 생성 단계 검사: `aligned`·`alignedat`·`gathered`·`split`(`INNER_ALIGNMENT_ENVIRONMENTS`)을 equation 블록의 허용
+  환경에서 뺐다. 쓰면 생성 중에 거부되고, 메시지가 `align`을 쓰라고 알려 준다. `cases`와 행렬은 수식의 일부이므로
+  그대로 허용한다.
+- assembler: 본문이 display 환경으로 시작하지 않으면 `equation`으로 감싸는 동작(§3.3)은 안전장치로 남겼다.
+  검사기를 끈 실행에서 `aligned`가 새어 들어와도 math 모드 밖으로 나가지 않는다.
+- label 위치: `align`에 label을 `\begin{…}` **바로 뒤**에 넣는다. 이전에는 그 줄 끝에 넣었기 때문에, 한 줄짜리
+  `\begin{align} x &= 1 \end{align}`이면 label이 환경 밖으로 나갔다.
+- 테스트(`test/test_equation_inner_environment.py`, 12개): pilot 유도식을 `align`으로 쓴 것, 한 줄짜리 `align`,
+  감싸기 안전장치 — 세 경우를 tectonic으로 실제 컴파일하고 `\eqref`가 해결되는지까지 확인한다.
+
+### 5.2 (a) 본문을 바꾸지 않는 재선언
+
+- 분리 방식에서 `repair_claim`은 `_redeclare_claim`으로 간다. 추출 agent는 다음을 받는다:
+  번호가 붙은 블록, 실패한 계산(번호로 표시), 검증기 메시지.
+  답은 둘 중 하나다:
+  - 다른 계산: 연산 + 번호들. `accept_indexed_calculations`를 통과하고, 실패한 계산과 달라야 받는다.
+  - `{"claim": null}`: "본문이 정말 이 계산을 말한다", 즉 본문 산술이 틀렸다는 뜻이다.
+- 본문은 어느 경우에도 바뀌지 않는다. 재선언이 받아들여지면 claim만 바뀌고 다시 검증된다.
+- `null`이거나 모든 시도가 거부되면 FAIL은 미해결로 남는다. 기록은 `phase="claim_redeclare"`로 남기고, `null`이면
+  `[text_error_confirmed]` 표시를 붙인다. `null` 뒤에는 더 묻지 않는다. 다시 물으면 다른 오독을 유도할 뿐이다.
+- inline 모드의 claim 수리(`patch_claim`, 1(b))는 그대로다.
+- **반복 감시:** pilot 하네스에 `math_repairs_changing_text`를 넣었다. 수리가 본문을 바꾼 횟수이고, 분리 방식에서는
+  0이어야 한다. 지난 pilot(`math_pilot_f`)에 적용하면 7이 나온다. 재선언 결과도 accepted / refused /
+  text_error_confirmed로 따로 센다.
+
+### 5.3 섹션은 `sec_`, 블록은 `blo_`
+
+- `src/common/state.py`: `SECTION_ID_PREFIX`, `BLOCK_ID_PREFIX`, `section_id_for`, `block_id_for`.
+- planner `_sanitize_plan_identifiers` → `_prefix_section_and_block_ids`.
+  - 모든 SECTION/SUBSECTION id를 `sec_<id>`로, 모든 블록 id를 `blo_<id>`로 바꾼다. 이미 접두어가 있으면 그대로 둔다.
+  - 같은 대응표로 hierarchy edge, blueprint의 `section_id`, figure slot의 `owner_section`·`anchor_after_block`을
+    함께 고친다. 그림 같은 다른 노드의 id는 건드리지 않는다.
+  - 모델에게 맡기지 않고 결정론적으로 하므로, 모델이 규칙을 어겨도 항상 구별된다.
+- 필수 섹션 매칭(`_match_required_section`)의 정확한 id 단계는 benchmark id와 `sec_`가 붙은 id를 모두 받는다.
+  그래서 `formal_setup`은 `sec_formal_setup`과 id로 바로 맞는다.
+- 테스트(`test/test_section_block_ids.py`, 5개): pilot의 실제 충돌 형태(섹션 `gross_margin_analysis` 안의 같은 이름
+  블록), 참조가 모두 따라 바뀌는지, 바뀐 plan이 검증을 통과하는지, 두 번 적용해도 같은지, 접두어가 붙은 섹션과의
+  매칭과 cross-section dependency 연결.

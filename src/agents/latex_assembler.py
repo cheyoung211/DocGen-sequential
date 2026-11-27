@@ -153,16 +153,20 @@ ALLOWED_ENVIRONMENTS = {
         "equation*",
         "align",
         "align*",
-        "aligned",
         "gather",
         "gather*",
         "multline",
         "multline*",
-        "split",
         "cases",
     }
     | MATRIX_ENVIRONMENTS,
 }
+# User decision 2026-11-27: an equation block uses only environments that
+# open math mode themselves -- several aligned lines are one `align`, never
+# `aligned`/`split` (inner environments that need an enclosing math
+# environment). The two were allowed before and are refused now, with a
+# message saying what to write instead.
+INNER_ALIGNMENT_ENVIRONMENTS = {"aligned", "alignedat", "gathered", "split"}
 # The EQUATION environments that open math mode themselves. The rest of
 # ALLOWED_ENVIRONMENTS[EQUATION] (aligned, split, cases, matrices) are inner
 # environments that need an enclosing math environment -- see _render_equation.
@@ -237,6 +241,11 @@ def validate_fragment_environments(block_type: SemanticBlockType, content: str, 
     for token in ENVIRONMENT_TOKEN.finditer(normalized):
         name = token.group("name")
         if name in FORBIDDEN_LAYOUT_ENVIRONMENTS or name not in allowed:
+            if name in INNER_ALIGNMENT_ENVIRONMENTS and block_type == SemanticBlockType.EQUATION:
+                raise ValueError(
+                    f"Block '{block_id}' may not use LaTeX environment '{name}': write the lines as one "
+                    "\\begin{align}...\\end{align}, which opens math mode itself."
+                )
             raise ValueError(
                 f"Block '{block_id}' may not use LaTeX environment '{name}'."
             )
@@ -2054,7 +2063,11 @@ class LatexAssembler:
                 default_block_label(LayoutBlockKind.EQUATION, layout.id),
                 f"equation block '{layout.id}'",
             )
-            begin_match = re.search(r"\\begin\{[A-Za-z*]+\}[^\n]*", equation)
+            # right after "\begin{name}" (and an argument such as alignat's
+            # "{2}"), never at the end of that line: a one-line
+            # "\begin{align} x &= 1 \end{align}" used to get its label after
+            # \end{align}, outside the environment
+            begin_match = re.match(r"\\begin\s*\{[A-Za-z*]+\}(?:\{[^{}]*\})?", equation)
             insert_at = begin_match.end()
             return (
                 equation[:insert_at]

@@ -162,6 +162,11 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
         # extract mode (2026-11-27): one record per block per extraction attempt
         "extraction_passes": 0, "extraction_passes_clean": 0, "extraction_rejected_claims": 0,
         "extraction_rejection_reasons": {}, "blocks_extraction_failed": 0, "blocks_extracted": 0,
+        # extract-mode math repair (2026-11-27, decision (a)): re-declaration only
+        "claim_redeclare_accepted": 0, "claim_redeclare_refused": 0, "claim_redeclare_text_error_confirmed": 0,
+        # the problem decision (a) is meant to stop: a math repair that changed the text.
+        # Should stay 0 in extract mode; the user asked to be told if it recurs.
+        "math_repairs_changing_text": 0,
     }
     operations: Counter = Counter()
     reasons: Counter = Counter()
@@ -211,6 +216,18 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
             continue  # counted from the final blocks above; not a render attempt
         if phase == "claim_repair":
             declaration["claim_repair_accepted" if record.get("rendered") else "claim_repair_refused"] += 1
+            if record.get("rendered") and record.get("rendered_content") != record.get("original_content"):
+                declaration["math_repairs_changing_text"] += 1
+            continue
+        if phase == "claim_redeclare":
+            if record.get("rendered"):
+                declaration["claim_redeclare_accepted"] += 1
+                if record.get("rendered_content") != record.get("original_content"):
+                    declaration["math_repairs_changing_text"] += 1
+            elif any(str(e.get("message", "")).startswith("[text_error_confirmed]") for e in record.get("errors", [])):
+                declaration["claim_redeclare_text_error_confirmed"] += 1
+            else:
+                declaration["claim_redeclare_refused"] += 1
             continue
         if phase == "extraction":
             declaration["extraction_passes"] += 1
@@ -695,6 +712,10 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             "claims_dropped": total("claims_dropped"),
             "claim_repair_accepted": total("claim_repair_accepted"),
             "claim_repair_refused": total("claim_repair_refused"),
+            "claim_redeclare_accepted": total("claim_redeclare_accepted"),
+            "claim_redeclare_refused": total("claim_redeclare_refused"),
+            "claim_redeclare_text_error_confirmed": total("claim_redeclare_text_error_confirmed"),
+            "math_repairs_changing_text": total("math_repairs_changing_text"),
             "extraction_passes": total("extraction_passes"),
             "extraction_passes_clean": total("extraction_passes_clean"),
             "extraction_rejected_claims": total("extraction_rejected_claims"),

@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set
 
 from src.common.schemas import PlannerOutput, TextAgentOutput
-from src.common.state import DocumentBlueprint, LayoutBlockKind, SectionLayout
+from src.common.state import DocumentBlueprint, LayoutBlockKind, SectionLayout, section_id_for
 from src.dataset.schemas import BenchmarkItem, ComponentType, RequiredSection
 from src.evaluation.schemas import ContractCategoryDetail, ContractItemStatus, ContractResult
 
@@ -187,7 +187,9 @@ def _match_required_section(
     section, trying section_id, then normalized title, then purpose/title
     keyword overlap -- see this module's docstring for why in that order."""
     by_id = {s.section_id: s for s in blueprint.sections}
-    candidate = by_id.get(req.section_id)
+    # planned section ids carry the ``sec_`` prefix (2026-11-27); a required
+    # section's id matches either spelling
+    candidate = by_id.get(req.section_id) or by_id.get(section_id_for(req.section_id))
     if candidate is not None and candidate.section_id not in claimed_ids:
         return candidate, "section_id"
 

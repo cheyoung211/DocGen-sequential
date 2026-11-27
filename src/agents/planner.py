@@ -11,7 +11,16 @@ from src.agents.latex_assembler import (
     validate_plain_title,
 )
 from src.common.schemas import PlannerInput, PlannerOutput
-from src.common.state import DocumentKind, DocumentBlueprint, LatexComponent, LayoutBlockKind, NodeType, SAFE_IDENTIFIER
+from src.common.state import (
+    DocumentKind,
+    DocumentBlueprint,
+    LatexComponent,
+    LayoutBlockKind,
+    NodeType,
+    SAFE_IDENTIFIER,
+    block_id_for,
+    section_id_for,
+)
 from src.dataset.schemas import CrossSectionDependency, DependencyRelation, RequiredSection
 from src.evaluation.event_logger import AttemptTracker, EventLogger
 # Reused as-is from the evaluation layer rather than reimplemented here, so
@@ -333,7 +342,62 @@ def _sanitize_plan_identifiers(plan_data: dict) -> dict:
             sanitized_slots[_safe_id(key)] = slot
         blueprint["figure_slots"] = sanitized_slots
 
+    _prefix_section_and_block_ids(plan_data)
     return plan_data
+
+
+def _prefix_section_and_block_ids(plan_data: dict) -> None:
+    """User decision 2026-11-27: section and block ids must be told apart --
+    every SECTION/SUBSECTION id becomes ``sec_<id>`` and every block id
+    ``blo_<id>`` (unchanged when the model already wrote the prefix). Done
+    here, deterministically, rather than asked of the model: every
+    reference to a renamed id (hierarchy edges, the blueprint's
+    ``section_id``, a figure slot's ``owner_section``/``anchor_after_block``)
+    is rewritten with the same map, so the plan stays consistent. Ids of
+    other nodes (figures, tables, bibliography) are not touched."""
+    section_types = {NodeType.SECTION.value, NodeType.SUBSECTION.value}
+    sections: dict = {}
+    for node in plan_data.get("nodes_to_create") or []:
+        if isinstance(node, dict) and isinstance(node.get("id"), str) and str(node.get("type")) in section_types:
+            sections[node["id"]] = section_id_for(node["id"])
+    blueprint = plan_data.get("blueprint") or {}
+    for section in blueprint.get("sections") or []:
+        if isinstance(section.get("section_id"), str):
+            sections.setdefault(section["section_id"], section_id_for(section["section_id"]))
+    blocks: dict = {}
+    for section in blueprint.get("sections") or []:
+        for block in section.get("blocks") or []:
+            if isinstance(block.get("id"), str):
+                blocks[block["id"]] = block_id_for(block["id"])
+
+    def as_section(value):
+        return sections.get(value, value) if isinstance(value, str) else value
+
+    for node in plan_data.get("nodes_to_create") or []:
+        if isinstance(node, dict) and node.get("id") in sections:
+            node["id"] = sections[node["id"]]
+    for edge in plan_data.get("hierarchy_edges") or []:
+        if isinstance(edge, dict):
+            for key in ("from_id", "to_id", "parent", "child"):
+                if key in edge:
+                    edge[key] = as_section(edge[key])
+        elif isinstance(edge, list):
+            for i, value in enumerate(edge):
+                edge[i] = as_section(value)
+    for section in blueprint.get("sections") or []:
+        if "section_id" in section:
+            section["section_id"] = as_section(section["section_id"])
+        for block in section.get("blocks") or []:
+            if block.get("id") in blocks:
+                block["id"] = blocks[block["id"]]
+    figure_slots = blueprint.get("figure_slots") or {}
+    if isinstance(figure_slots, dict):
+        for slot in figure_slots.values():
+            if isinstance(slot, dict):
+                if "owner_section" in slot:
+                    slot["owner_section"] = as_section(slot["owner_section"])
+                if slot.get("anchor_after_block") in blocks:
+                    slot["anchor_after_block"] = blocks[slot["anchor_after_block"]]
 
 
 def _classify_generation_error(exc: Exception) -> str:
@@ -473,9 +537,8 @@ You are the Lead Document Architect. Your goal is to design both a hierarchical 
        (or `table`/`notation_table` if it is not a direct two-way contrast);
        a "terminology table" or "classification table" -> `table`; a "risk
        callout" or generic "callout" -> `warning`; "aligned equations" or a
-       "derivation" -> `equation` (write the lines as one `aligned`
-       environment body, not `align`; the composer wraps it in a single
-       numbered equation); a "figure placeholder" -> `figure`.
+       "derivation" -> `equation` (write the lines as one complete `align`
+       environment, which opens math mode itself; never `aligned`); a "figure placeholder" -> `figure`.
 
 ### Available Tools:
 {tool_schemas}

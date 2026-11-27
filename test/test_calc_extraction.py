@@ -294,23 +294,86 @@ class ExtractModeTextAgentTest(unittest.TestCase):
 
 
 class ExtractModeRuntimeTest(unittest.TestCase):
-    def test_wrong_arithmetic_in_the_written_text_fails_and_is_repaired_at_claim_level(self) -> None:
+    # 2026-11-27 decision (a): in extract mode a math FAIL never changes the
+    # text -- the extractor re-declares the calculation or confirms it
+
+    _GROWTH = "Revenue rose from 100 to 120, a growth of 20 percent."
+
+    def _run(self, tmp, responses, text):
+        h = _extract_harness(tmp, [_response(_block("b1", text))] + responses)
+        h.draft("sec")
+        h.runtime.verify_and_repair_section("sec")
+        return h, h.runtime.finalize()
+
+    def test_an_extractor_misreading_is_redeclared_and_the_text_is_untouched(self) -> None:
+        misread = _spec(self._GROWTH, "percentage", ["100", "120"], "20")  # 100/120*100 = 83.3
         with tempfile.TemporaryDirectory() as tmp:
-            h = _extract_harness(
+            h, summary = self._run(
                 tmp,
                 [
-                    _response(_block("b1", _SUM)),
-                    _extraction(_answer("b1", [_spec(_SUM, "sum", ["12", "15", "8"], "36")])),
-                    _claim_reply({"claim_id": "c1", "operation": "sum", "operands": [12, 15, 8], "result": 35}),
+                    _extraction(_answer("b1", [misread])),
+                    json.dumps({"claim": dict(misread, operation="percentage_change")}),
                 ],
+                self._GROWTH,
             )
-            h.draft("sec")
-            h.runtime.verify_and_repair_section("sec")
-            summary = h.runtime.finalize()
-            self.assertEqual(_saved(tmp)["b1"]["content"], "The parts 12 + 15 + 8 add up to 35 in total.")
-            self.assertEqual((summary.claims_pass, summary.claims_fail), (1, 0))
-            self.assertEqual(summary.repairs_succeeded, 1)
-            self.assertTrue(summary.verified)
+            saved = _saved(tmp)["b1"]
+            self.assertEqual(saved["content"], self._GROWTH)
+            self.assertEqual(saved["math_claims"][0]["operation"], "percentage_change")
+            self.assertEqual((summary.claims_pass, summary.claims_fail, summary.repairs_succeeded), (1, 0, 1))
+            self.assertIn("[n1=100]", h.llm.prompts[2])  # re-declaration sees the tagged block
+            self.assertIn("The text is NOT changed", h.llm.prompts[2])
+
+    def test_a_confirmed_text_error_stays_failed_and_the_text_stays_as_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h, summary = self._run(
+                tmp,
+                [
+                    _extraction(_answer("b1", [_spec(_SUM, "sum", ["12", "15", "8"], "36")])),
+                    json.dumps({"claim": None}),
+                    json.dumps({"claim": None}),
+                ],
+                _SUM,
+            )
+            self.assertEqual(_saved(tmp)["b1"]["content"], _SUM)  # 36 stays: reported, not rewritten
+            self.assertEqual((summary.claims_pass, summary.claims_fail), (0, 1))
+            self.assertIn("math_fail", {u.kind for u in summary.unresolved})
+            self.assertFalse(summary.verified)
+            records = [json.loads(p.read_text()) for p in sorted((Path(tmp) / "req" / "sections").glob("sec.math_declaration_pass_*.json"))]
+            confirmed = [r for r in records if r["phase"] == "claim_redeclare"]
+            self.assertTrue(confirmed and all(r["errors"][0]["message"].startswith("[text_error_confirmed]") for r in confirmed))
+            self.assertTrue(all(r["original_content"] == _SUM for r in confirmed))
+
+    def test_the_same_failing_calculation_is_refused_and_asked_again(self) -> None:
+        misread = _spec(self._GROWTH, "percentage", ["100", "120"], "20")
+        with tempfile.TemporaryDirectory() as tmp:
+            h, summary = self._run(
+                tmp,
+                [
+                    _extraction(_answer("b1", [misread])),
+                    json.dumps({"claim": misread}),
+                    json.dumps({"claim": dict(misread, operation="percentage_change")}),
+                ],
+                self._GROWTH,
+            )
+            self.assertIn("same calculation that failed", h.llm.prompts[3])
+            self.assertEqual(summary.claims_pass, 1)
+
+    def test_a_wrong_redeclaration_stays_failed_without_touching_the_text(self) -> None:
+        misread = _spec(self._GROWTH, "percentage", ["100", "120"], "20")
+        with tempfile.TemporaryDirectory() as tmp:
+            h, summary = self._run(
+                tmp,
+                [
+                    _extraction(_answer("b1", [misread])),
+                    json.dumps({"claim": dict(misread, operation="ratio")}),  # still wrong
+                    json.dumps({"claim": None}),
+                    json.dumps({"claim": None}),
+                ],
+                self._GROWTH,
+            )
+            self.assertEqual(_saved(tmp)["b1"]["content"], self._GROWTH)
+            self.assertEqual(summary.claims_fail, 1)
+            self.assertEqual(summary.repairs_succeeded, 0)
 
     def test_a_regenerated_block_is_extracted_again_and_only_it(self) -> None:
         second = "The parts 10 + 15 + 8 add up to 33 in total."

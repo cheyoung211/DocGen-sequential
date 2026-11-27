@@ -306,7 +306,8 @@ REMEDIATION_HINTS: Dict[str, str] = {
         "may not contain a numbered/labeled display-math or box environment, "
         "even if the instructions ask for something \"numbered\" or \"labeled\" -- "
         "write it as inline math ($...$) instead; a numbered, cross-referenceable "
-        "version belongs in a dedicated `equation` block only. Exception: matrix "
+        "version belongs in a dedicated `equation` block only. In an `equation` block, write "
+        "several aligned lines as \\begin{align}...\\end{align}, never `aligned` or `split`. Exception: matrix "
         "notation (matrix, pmatrix, bmatrix, vmatrix, Vmatrix, smallmatrix) is "
         "allowed directly in any block type's content, inside $...$ -- it is not "
         "numbered/labeled, so it does not need a dedicated `equation` block."
@@ -462,7 +463,7 @@ Generate content for exactly the requested layout blocks.
 | table, notation_table | Markdown pipe table, `tabular`/`tabularx` fragment, or complete table returned by a data tool. |
 | theorem | Statement only; no theorem environment or label. |
 | proof_sketch | Proof steps only; no proof environment. |
-| equation | Math body only. For several aligned lines (a derivation), write one `\begin{aligned}...\end{aligned}` body; the composer wraps it in a single numbered equation. Do not use `align`. |
+| equation | Math body only, or one complete environment that opens math mode itself (`align`, `gather`, `multline`, `equation`). For several aligned lines (a derivation), write `\begin{align}...\end{align}`; never `aligned` or `split`. |
 | figure_reference | One sentence referencing an existing supplied asset and figure label; no image or figure environment. |
 
 For Markdown pipe tables:
@@ -1016,6 +1017,10 @@ class TextAgent:
             producer_model=self.llm.model_name,
             outer_iteration=outer_iteration,
         )
+        if self.calc_declaration_mode == "extract":
+            return self._redeclare_claim(
+                node_id, block, claim, feedback, graph, persisted, sections_dir, tracker, usage_sink, max_attempts,
+            )
         user_prompt = self._claim_repair_prompt(block, claim, feedback)
         last_error: Optional[str] = None
         for attempt in range(1, max_attempts + 1):
@@ -1079,6 +1084,140 @@ class TextAgent:
             )
             tracker.record_success(attempt, resulting_artifact_id=f"{node_id}.blocks.json")
             print(f"[TextAgent] Repaired claim '{claim_id}' of block '{block_id}' in section: {node_id}")
+            return output
+
+        tracker.record_exhausted()
+        return None
+
+    def _redeclare_claim(
+        self,
+        node_id: str,
+        block: ContentBlock,
+        claim: DeclaredCalculation,
+        feedback: str,
+        graph: DocumentGraph,
+        persisted: TextAgentOutput,
+        sections_dir: Path,
+        tracker: AttemptTracker,
+        usage_sink: Optional[list],
+        max_attempts: int,
+    ) -> Optional[TextAgentOutput]:
+        """Extract-mode math repair (user decision 2026-11-27, option (a)):
+        the text is never changed. In the real extract-mode pilot every
+        claim repair that rewrote numbers broke a CORRECT text (7 of 7) --
+        the FAILs were the extractor's misreadings (wrong operation, wrong
+        operand order, a year taken as an operand), and rewriting the text
+        to match them is the wrong direction.
+
+        The extractor is shown the block (numbers tagged) and the claim it
+        declared, as refs, with the verifier's message, and either names
+        the calculation again (operation + refs; accepted only through
+        ``accept_indexed_calculations``, and only if it differs from the
+        failing one) or answers ``"claim": null`` -- "the text really states
+        this calculation", i.e. the text's arithmetic is wrong. That answer,
+        and every refused attempt, leaves the FAIL unresolved and the text
+        as it is; a ``claim_redeclare`` record says which happened.
+        Returns the saved output (claims changed, content identical) or
+        ``None``."""
+        candidates = number_candidates(block.content)
+        by_offset = {c.offset: c.ref for c in candidates}
+        old_spec = {
+            "operation": claim.operation,
+            "operands": [by_offset.get(a[0].offset) if a else None for a in claim.operand_anchors],
+            "result": by_offset.get(claim.result_anchors[0].offset) if claim.result_anchors else None,
+        }
+        base_prompt = (
+            "A verifier recomputed a calculation you declared in this block and it does not match.\n\n"
+            f"Verifier: {feedback}\n\n"
+            f"Declared calculation (numbers by ref): {json.dumps(old_spec)}\n\n"
+            "The text is NOT changed. Read the block again (numbers tagged [n3=1000000]) and decide:\n"
+            "- if the text states a different calculation (another operation, another operand order, or other "
+            "numbers), answer it: {\"claim\": {\"operation\": ..., \"operands\": [\"n..\", ...], \"result\": \"n..\"}}\n"
+            "- if the text really states exactly this calculation (so its arithmetic is wrong), answer "
+            "{\"claim\": null}.\n\n"
+            "Operations: `sum`, `mean`, `product`; `difference` is the first operand minus all the others; "
+            "`ratio` is a/b; `percentage` is a/b*100; `percentage_change` is (new-old)/old*100 with operands "
+            "[old, new]; `power` has operands [base, exponent].\n\n"
+            f"Block:\n{tagged_text(block.content, candidates)}"
+        )
+        last_error: Optional[str] = None
+        for attempt in range(1, max_attempts + 1):
+            raw_response: Optional[str] = None
+            outcome = "refused"
+            try:
+                raw_response = self.llm.generate(
+                    system_prompt=CALC_EXTRACTION_SYSTEM_PROMPT,
+                    user_prompt=base_prompt + (
+                        f"\n\nYour previous answer was refused: {last_error}\nFix that and answer again."
+                        if last_error else ""
+                    ),
+                    temperature=0.0,
+                    max_new_tokens=1024,
+                    usage_sink=usage_sink,
+                )
+                data = json.loads(self.llm.extract_json_block(raw_response))
+                if not isinstance(data, dict) or "claim" not in data:
+                    raise ValueError('answer {"claim": {...}} or {"claim": null}')
+                spec = data["claim"]
+                if spec is None:
+                    outcome = "text_error_confirmed"
+                    raise ValueError("the extractor confirms the declared calculation: the text's arithmetic is wrong")
+                if isinstance(spec, dict) and spec.get("operation") == old_spec["operation"] \
+                        and spec.get("operands") == old_spec["operands"] and spec.get("result") == old_spec["result"]:
+                    raise ValueError(
+                        "that is the same calculation that failed; name a different one, or answer {\"claim\": null} "
+                        "if the text really states it"
+                    )
+                start = time.perf_counter()
+                result = accept_indexed_calculations(block.content, candidates, [spec])
+                latency_s = time.perf_counter() - start
+                if result.rejected:
+                    raise ValueError(result.rejected[0])
+                [redeclared] = result.claims
+                redeclared = redeclared.model_copy(update={"claim_id": claim.claim_id})
+                new_claims = [redeclared if c.claim_id == claim.claim_id else c for c in block.math_claims]
+                problems = verify_declared_anchors(block.content, new_claims)
+                if problems:
+                    raise ValueError("; ".join(problems))
+                outcome = "redeclared"
+            except Exception as exc:  # noqa: BLE001 -- every refusal is fed back; nothing changes on disk
+                last_error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, ValueError) else str(exc)
+                persist_math_declaration_pass(
+                    sections_dir, node_id, phase="claim_redeclare", block_id=block.block_id,
+                    original_content=block.content,
+                    result=RenderedCalculations(
+                        content=block.content, claims=list(block.math_claims),
+                        errors=[MathDeclarationError(claim_id=claim.claim_id, message=f"[{outcome}] {last_error}")],
+                    ),
+                    latency_s=0.0,
+                )
+                tracker.record_failure(attempt, "math_claim", last_error)
+                self._persist_failed_attempt(
+                    sections_dir, node_id, attempt=attempt, error_message=f"claim re-declaration: {last_error}",
+                    failing_blocks=[block], raw_response=raw_response,
+                )
+                print(f"[TextAgent] Claim re-declaration {attempt}/{max_attempts} for '{block.block_id}/{claim.claim_id}': {last_error}")
+                if outcome == "text_error_confirmed":
+                    break  # asking again would only invite a different misreading
+                continue
+
+            persist_math_declaration_pass(
+                sections_dir, node_id, phase="claim_redeclare", block_id=block.block_id,
+                original_content=block.content,
+                result=RenderedCalculations(content=block.content, claims=new_claims, errors=[]),
+                latency_s=latency_s,
+            )
+            self._snapshot_before_overwrite(sections_dir, node_id)
+            repaired = block.model_copy(update={"math_claims": new_claims})
+            output = persisted.model_copy(
+                update={"blocks": [repaired if b.block_id == block.block_id else b for b in persisted.blocks]}
+            )
+            self._write_semantic_artifacts(sections_dir, node_id, output)
+            graph.update_node_status(
+                node_id, NodeStatus.DRAFTED, content=self._render_draft_with_anchors(list(output.blocks))
+            )
+            tracker.record_success(attempt, resulting_artifact_id=f"{node_id}.blocks.json")
+            print(f"[TextAgent] Re-declared claim '{claim.claim_id}' of block '{block.block_id}' in section: {node_id}")
             return output
 
         tracker.record_exhausted()

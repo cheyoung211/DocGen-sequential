@@ -19,6 +19,25 @@ from pydantic import BaseModel, Field, field_validator
 # though they ultimately originate from LLM-generated planner output.
 SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
+#: User decision 2026-11-27: a section/subsection id and a block id must never
+#: be the same string (they share the artifact store's id space -- pilot
+#: math_pilot_f_r3 had a block named like its own section, and that section's
+#: verification could not run). Every planned section id starts with
+#: ``sec_`` and every block id with ``blo_``; the planner adds the prefix
+#: deterministically (``planner._sanitize_plan_identifiers``).
+SECTION_ID_PREFIX = "sec_"
+BLOCK_ID_PREFIX = "blo_"
+
+
+def section_id_for(raw: str) -> str:
+    """``raw`` as a section id: ``sec_`` added unless already there."""
+    return raw if raw.startswith(SECTION_ID_PREFIX) else f"{SECTION_ID_PREFIX}{raw}"
+
+
+def block_id_for(raw: str) -> str:
+    """``raw`` as a block id: ``blo_`` added unless already there."""
+    return raw if raw.startswith(BLOCK_ID_PREFIX) else f"{BLOCK_ID_PREFIX}{raw}"
+
 
 def _validate_safe_identifier(value: str) -> str:
     if not SAFE_IDENTIFIER.fullmatch(value):

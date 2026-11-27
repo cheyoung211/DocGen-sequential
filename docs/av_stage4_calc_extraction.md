@@ -140,7 +140,7 @@ no_trigger의 미완료 3회는 원인이 서로 다르다. 셋 다 추출과는
 - r4 통계: equation 블록에 `aligned` 뒤로 설명 문단까지 들어갔다. 3.3의 assembler 수정 이후로는 이것이 조립 단계 오류
   (수리 없음)로 끝난다. 그래서 같은 검사를 작성 단계로 옮겼다(§7).
 
-### 6.1 claim 수리가 맞는 본문을 망가뜨렸다 — 해결되지 않음, 결정 필요
+### 6.1 claim 수리가 맞는 본문을 망가뜨렸다 — 결정 (a)로 처리 (`av_stage4_decisions_2026_11_27.md` §5.2)
 
 본문 숫자를 바꾼 수리 7건이 **모두** 맞는 본문을 틀리게 만들었다. 모두 `repairs_succeeded`로 세어졌다.
 - "increase from 50 to 55" → "50 to 60"
@@ -179,4 +179,5 @@ extract 방식에서 버린 claim은 "추출 agent가 이름은 댔지만 받아
 - equation 블록 본문 검사를 작성 단계로 옮겼다. `latex_assembler.equation_body_problem`을 assembler와
   TextAgent(`equation_shape`)가 함께 쓴다. 수식 본문 밖에 `$`가 남으면 생성 중에 거부되고, 작성 agent가 사유를 받아
   다시 쓴다.
-- §6.1은 결정이 필요해서 손대지 않았다.
+- §6.1: 사용자 결정 (a). 분리 방식에서 계산 FAIL 수리는 재선언만 하고, 본문은 바꾸지 않는다.
+- 블록 id·섹션 id 충돌(§6.3): 사용자 결정에 따라 `sec_`/`blo_` 접두어로 구분한다.
