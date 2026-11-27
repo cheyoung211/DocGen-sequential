@@ -176,6 +176,32 @@ DISPLAY_MATH_ENVIRONMENTS = {
     "multline",
     "multline*",
 }
+def equation_body_problem(content: str) -> Optional[str]:
+    """Why an EQUATION block's content cannot be rendered as one math body,
+    or ``None``. The same rule ``LatexAssembler._render_equation`` applies,
+    exposed so TextAgent can reject the block at generation time (with a
+    retry) instead of the assembler raising after every section is drafted
+    -- an integration error has no repair. Real case (pilot
+    ``math_pilot_f_r4``, stats ``derivation``): an ``aligned`` body followed
+    by a prose paragraph with inline ``$...$``."""
+    equation = content.strip()
+    opening = re.match(r"\\begin\s*\{(?P<name>[A-Za-z*]+)\}", equation)
+    if opening is not None and opening.group("name") in DISPLAY_MATH_ENVIRONMENTS:
+        return None
+    if equation.startswith(r"\[") and equation.endswith(r"\]"):
+        return None
+    if equation.startswith("$$") and equation.endswith("$$"):
+        equation = equation[2:-2].strip()
+    elif equation.startswith("$") and equation.endswith("$"):
+        equation = equation[1:-1].strip()
+    if "$" in equation:
+        return (
+            "the equation block holds more than one math body (a '$' remains outside it) -- put only the "
+            "formula in this block and any explanation in a separate paragraph block"
+        )
+    return None
+
+
 ENVIRONMENT_TOKEN = re.compile(r"\\(?P<action>begin|end)\s*\{(?P<name>[A-Za-z*]+)\}")
 
 
@@ -2041,7 +2067,7 @@ class LatexAssembler:
             equation = equation[2:-2].strip()
         elif equation.startswith("$") and equation.endswith("$"):
             equation = equation[1:-1].strip()
-        if "$" in equation:
+        if equation_body_problem(block.content) is not None:
             raise ValueError(
                 f"Equation block contains a stray '$' outside its single math body: {block.content!r}"
             )

@@ -656,9 +656,13 @@ class NumberCandidate(BaseModel):
 
 
 #: A plain number literal: not glued to a word, a dot, a comma or another
-#: digit on the left, and not followed by a decimal point+digit or a
-#: thousands group on the right (``1,000,000`` is not a candidate at all).
-_CANDIDATE_NUMBER = re.compile(r"(?<![\w.,])-?\d+(?:\.\d+)?(?![\d.]\d|,\d{3})")
+#: digit on the left, and on the right not followed by a digit, a decimal
+#: point+digit or a comma+digit (``1,000,000`` is not a candidate at all).
+#: The right-hand guard must reject a following DIGIT too: without it the
+#: regex backtracks and takes a prefix -- in the real pilot (2026-11-27,
+#: ``math_pilot_f_r4``) ``$400,000`` yielded the candidate ``40``, a repair
+#: rewrote it, and the page read ``$4000000,000``.
+_CANDIDATE_NUMBER = re.compile(r"(?<![\w.,])-?\d+(?:\.\d+)?(?!\d|\.\d|,\d)")
 
 
 def number_candidates(content: str) -> List[NumberCandidate]:

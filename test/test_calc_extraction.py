@@ -82,6 +82,10 @@ class CandidatesAndAcceptanceTest(unittest.TestCase):
 
     def test_numbers_with_thousands_separators_are_not_candidates(self) -> None:
         self.assertEqual([c.text for c in number_candidates("From 1,000,000 to 1200000.")], ["1200000"])
+        # pilot math_pilot_f_r4: the regex backtracked and offered "40" out of
+        # "$400,000"; a repair rewrote it and the page read "$4000000,000"
+        self.assertEqual(number_candidates("COGS was $400,000 and revenue $1,100,000."), [])
+        self.assertEqual([c.text for c in number_candidates("from 50 to 55, then -0.10")], ["50", "55", "-0.10"])
 
     def test_tagging_shows_refs_without_changing_what_is_stored(self) -> None:
         self.assertEqual(

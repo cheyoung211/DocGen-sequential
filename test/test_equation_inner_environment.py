@@ -94,6 +94,32 @@ class PromptsAskForAlignedTest(unittest.TestCase):
         self.assertIn("Do not use `align`", SYSTEM_PROMPT)
 
 
+class EquationBodyCheckedAtGenerationTest(unittest.TestCase):
+    """Pilot math_pilot_f_r4 (stats, derivation): an aligned body followed by a
+    prose paragraph with inline math reached the assembler, which raised an
+    integration error -- a stage with no repair. The same rule now rejects
+    the block while it is generated, so the writer gets a retry."""
+
+    def _codes(self, content: str) -> list:
+        from src.agents.text_agent import TextAgent
+
+        class _NoLLM:
+            model_name = "none"
+
+        agent = TextAgent(llm_client=_NoLLM())
+        block = ContentBlock(block_id="eq", type=SemanticBlockType.EQUATION, content=content)
+        return [e.code for e in agent._validate_one_block(block, LayoutBlock(id="eq", kind=LayoutBlockKind.EQUATION))]
+
+    def test_an_aligned_body_followed_by_prose_is_rejected_while_generating(self) -> None:
+        content = PILOT_DERIVATION + "\n\nThe derivation begins with $E[(y - \\hat{f}(x))^2]$ and expands it."
+        self.assertIn("equation_shape", self._codes(content))
+        with self.assertRaises(ValueError):
+            _render(content)  # the assembler applies the same rule
+
+    def test_a_plain_aligned_body_still_passes(self) -> None:
+        self.assertNotIn("equation_shape", self._codes(PILOT_DERIVATION))
+
+
 @unittest.skipUnless(shutil.which("tectonic"), "tectonic not installed")
 class PilotDerivationCompilesTest(unittest.TestCase):
     def test_pilot_derivation_compiles(self) -> None:

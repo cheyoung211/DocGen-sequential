@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from scripts.llm_client import LLMClient
 from src.agents.latex_assembler import (
     ENVIRONMENT_TOKEN,
+    equation_body_problem,
     convert_markdown_emphasis,
     find_markdown_emphasis_matches,
     is_markdown_table,
@@ -283,6 +284,9 @@ def _validate_component_content_shape(
                 "notation ('=', '^', '_', '$', or a LaTeX command) -- write an actual "
                 "mathematical expression, not a prose description of one."
             )
+        body_problem = equation_body_problem(content)
+        if body_problem is not None:
+            raise ValueError(f"Block '{block_id}': {body_problem}.")
 
 
 # One deterministic, rule-specific remediation instruction per SemanticBlockError
