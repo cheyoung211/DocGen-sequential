@@ -76,15 +76,14 @@ DEFAULT_SAMPLE_IDS = (
 )
 
 _DECLARATION_ERROR_CLASSES = (
-    # extract mode (accept_extracted_calculations)
-    ("extraction_text_changed", re.compile(r"annotation changes the text|does not reproduce the original")),
-    ("extraction_value_mismatch", re.compile(r"is declared as .* but the text shows")),
-    ("extraction_no_plain_number", re.compile(r"stands where the original has no plain number")),
-    ("extraction_undeclared_placeholder", re.compile(r"placeholders name undeclared|placeholders were written")),
+    # extract mode (accept_indexed_calculations)
+    ("extraction_unknown_ref", re.compile(r"unknown number ref|must be a list of number refs|must be one number ref|must be a JSON object")),
+    ("extraction_result_is_operand", re.compile(r"cannot also be one of its operands")),
+    ("extraction_operand_form", re.compile(r"which the checker cannot anchor")),
     ("unsupported_operation", re.compile(r"unsupported operation")),
     ("operand_never_placed", re.compile(r"operand \d+ is never placed")),
     ("result_never_placed", re.compile(r"result is never placed")),
-    ("result_not_standalone", re.compile(r"not a standalone numeric literal")),
+    ("result_not_standalone", re.compile(r"standalone numeric literal")),
     ("undeclared_placeholder", re.compile(r"was not declared in math_claims")),
     ("operand_index_out_of_range", re.compile(r"names operand \d+, but the claim")),
     ("leftover_marker", re.compile(r"marker remains")),

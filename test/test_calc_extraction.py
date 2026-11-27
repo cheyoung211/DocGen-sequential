@@ -1,11 +1,15 @@
 """Writing and declaring as separate steps (user decision 2026-11-27).
 
-The writer writes plain text; a separate extraction call returns the same
-text with placeholders plus the claims; ``accept_extracted_calculations``
-accepts a claim only if the annotation reproduces the text exactly. Tests
-cover the deterministic acceptance, the TextAgent wiring (prompts, retry,
-failure, metadata), and the path through the math runtime (FAIL -> claim
-repair -> PASS) in extract mode.
+The writer writes plain text. The extractor is shown each block with its
+number literals tagged (``[n3=1000000]``) and answers, per calculation, the
+operation and the refs of its operands and result -- it never copies or
+edits text. ``accept_indexed_calculations`` builds each claim from the
+literals themselves and checks it with the existing anchor rules.
+
+Why refs and not a re-typed annotated copy: the first real extract-mode
+pilot (2026-11-27, ``outputs/math_pilot_e_r1``) returned re-typed texts with
+line breaks as backslash-n and placeholder names that did not match the
+declared claims -- 0 of 79 claims accepted.
 
 The first writer text below is the real pilot block the inline protocol
 rejected 6 times (``math_pilot_d_r4`` no_trigger, ``rg_hypothetical_example``:
@@ -19,86 +23,96 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test.test_math_mvp_scenarios import _SUM_TEXT, _Harness, _block, _claim_reply, _response
+from test.test_math_mvp_scenarios import _Harness, _block, _claim_reply, _response
 from src.agents.text_agent import (
     CALC_EXTRACTION_SYSTEM_PROMPT,
     EXTRACT_MODE_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
     TextAgent,
 )
-from src.common.schemas import DeclaredCalculation
-from src.core.math_declarations import accept_extracted_calculations, verify_declared_anchors
+from src.core.math_declarations import (
+    accept_indexed_calculations,
+    number_candidates,
+    tagged_text,
+    verify_declared_anchors,
+)
 
 
-def _d(**kw) -> DeclaredCalculation:
-    return DeclaredCalculation.model_validate(kw)
+def _ref(text: str, literal: str, occurrence: int = 0) -> str:
+    """The ref the candidate finder gives the ``occurrence``-th literal ``literal``."""
+    return [c.ref for c in number_candidates(text) if c.text == literal][occurrence]
+
+
+def _spec(text: str, operation: str, operands, result) -> dict:
+    """An extractor claim naming literals of ``text`` (each as literal or (literal, occurrence))."""
+    def ref(x):
+        return _ref(text, *x) if isinstance(x, tuple) else _ref(text, x)
+    return {"operation": operation, "operands": [ref(o) for o in operands], "result": ref(result)}
+
+
+def _accept(text: str, *specs: dict):
+    return accept_indexed_calculations(text, number_candidates(text), list(specs))
 
 
 _TEXT = "Revenue rose from 100 to 120, an increase of 20, or 20 percent."
-_ANNOTATED = (
-    "Revenue rose from [[calc:diff#1]] to [[calc:diff#0]], an increase of [[calc:diff]], or [[calc:g]] percent."
-)
-_DIFF = dict(claim_id="diff", operation="difference", operands=[120, 100], result=20)
-_G = dict(claim_id="g", operation="percentage_change", operands=[100, 120], result=20)
+_SUM = "The parts 12 + 15 + 8 add up to 36 in total."
 
 
-class AcceptExtractedCalculationsTest(unittest.TestCase):
-    def test_a_faithful_annotation_is_accepted_and_anchored_in_the_unchanged_text(self) -> None:
-        result = accept_extracted_calculations(_TEXT, _ANNOTATED, [_d(**_DIFF), _d(**_G)])
-        self.assertEqual([c.claim_id for c in result.claims], ["diff", "g"])
+class CandidatesAndAcceptanceTest(unittest.TestCase):
+    def test_claims_are_built_from_the_literals_and_anchored_in_the_unchanged_text(self) -> None:
+        result = _accept(
+            _TEXT,
+            _spec(_TEXT, "difference", ["120", "100"], ("20", 0)),
+            _spec(_TEXT, "percentage_change", ["100", "120"], ("20", 1)),
+        )
         self.assertEqual(result.rejected, {})
+        diff, growth = result.claims
+        self.assertEqual((diff.operation, diff.operands, diff.result, diff.decimals), ("difference", [120.0, 100.0], 20.0, 0))
         self.assertEqual(verify_declared_anchors(_TEXT, result.claims), [])
-        # g's operands are anchored on the numbers diff shows (shared operand)
-        self.assertEqual(result.claims[1].operand_anchors[0], result.claims[0].operand_anchors[1])
-
-    def test_an_annotation_that_changes_any_other_character_accepts_nothing(self) -> None:
-        result = accept_extracted_calculations(_TEXT, _ANNOTATED.replace("rose", "grew"), [_d(**_DIFF), _d(**_G)])
-        self.assertEqual(result.claims, [])
-        self.assertIn("changes the text", result.error)
-
-    def test_a_wrong_declared_value_rejects_only_that_claim(self) -> None:
-        # the extractor declared 25 where the text shows 20; diff is unaffected
-        result = accept_extracted_calculations(_TEXT, _ANNOTATED, [_d(**_DIFF), _d(**dict(_G, result=25))])
-        self.assertEqual([c.claim_id for c in result.claims], ["diff"])
-        self.assertIn("[[calc:g]] is declared as 25 but the text shows 20", result.rejected["g"])
+        self.assertEqual(growth.operand_anchors[0], diff.operand_anchors[1])  # one literal, two claims
 
     def test_wrong_arithmetic_in_the_text_is_accepted_for_the_verifier_to_fail(self) -> None:
-        text = "The parts 12 + 15 + 8 add up to 36 in total."
-        result = accept_extracted_calculations(
-            text, _SUM_TEXT, [_d(claim_id="tot", operation="sum", operands=[12, 15, 8], result=36)]
-        )
-        self.assertEqual([(c.claim_id, c.result) for c in result.claims], [("tot", 36.0)])
+        result = _accept(_SUM, _spec(_SUM, "sum", ["12", "15", "8"], "36"))
+        self.assertEqual([(c.operation, c.result) for c in result.claims], [("sum", 36.0)])
 
-    def test_a_placeholder_must_cover_a_plain_number(self) -> None:
-        thousands = accept_extracted_calculations(
-            "From 1,000 to 1,200.", "From [[calc:g#0]] to [[calc:g#1]].",
-            [_d(claim_id="g", operation="difference", operands=[1200, 1000], result=200)],
-        )
-        self.assertEqual(thousands.claims, [])
-        self.assertIn("changes the text", thousands.error)
-        word = accept_extracted_calculations(
-            "From one to 120.", "From [[calc:g#0]] to [[calc:g#1]].",
-            [_d(claim_id="g", operation="difference", operands=[120, 1], result=119)],
-        )
-        self.assertIn("no plain number", word.error)
+    def test_the_results_decimals_are_the_digits_it_is_written_with(self) -> None:
+        text = "The margin is 400000 / 1000000 = 0.40 of revenue."
+        [claim] = _accept(text, _spec(text, "ratio", ["400000", "1000000"], "0.40")).claims
+        self.assertEqual((claim.result, claim.decimals), (0.4, 2))
 
-    def test_placeholders_of_an_undeclared_claim_reject_the_annotation(self) -> None:
-        result = accept_extracted_calculations(_TEXT, _ANNOTATED, [_d(**_DIFF)])
+    def test_numbers_with_thousands_separators_are_not_candidates(self) -> None:
+        self.assertEqual([c.text for c in number_candidates("From 1,000,000 to 1200000.")], ["1200000"])
+
+    def test_tagging_shows_refs_without_changing_what_is_stored(self) -> None:
+        self.assertEqual(
+            tagged_text(_TEXT, number_candidates(_TEXT)),
+            "Revenue rose from [n1=100] to [n2=120], an increase of [n3=20], or [n4=20] percent.",
+        )
+
+    def test_each_refused_claim_says_why_and_does_not_block_the_others(self) -> None:
+        text = "Growth was 25\\% from 100 to 125; the margin 0.40 of 1000 is 400."
+        result = accept_indexed_calculations(
+            text, number_candidates(text),
+            [
+                {"operation": "percentage_change", "operands": [_ref(text, "100"), _ref(text, "125")], "result": _ref(text, "25")},
+                {"operation": "sum", "operands": ["n99"], "result": _ref(text, "400")},
+                {"operation": "ratio", "operands": [_ref(text, "400")], "result": _ref(text, "400")},
+                {"operation": "ratio", "operands": [_ref(text, "100")], "result": _ref(text, "125")},
+                {"operation": "product", "operands": [_ref(text, "0.40"), _ref(text, "1000")], "result": _ref(text, "400")},
+                {"operation": "difference", "operands": [_ref(text, "125"), _ref(text, "100")], "result": _ref(text, "25")},
+            ],
+        )
+        self.assertIn("standalone numeric literal", result.rejected[0])  # 25\% -- existing render rule
+        self.assertIn("unknown number ref(s) ['n99']", result.rejected[1])
+        self.assertIn("cannot also be one of its operands", result.rejected[2])
+        self.assertIn("needs exactly 2 operand(s)", result.rejected[3])
+        self.assertIn("written '0.40'", result.rejected[4])
+        self.assertIn("standalone numeric literal", result.rejected[5])
         self.assertEqual(result.claims, [])
-        self.assertIn("undeclared claim(s) ['g']", result.error)
 
-    def test_a_result_directly_before_a_backslash_command_is_rejected_by_the_render_rules(self) -> None:
-        text = "Growth was 25\\% from 100 to 125."
-        result = accept_extracted_calculations(
-            text, "Growth was [[calc:g]]\\% from [[calc:g#0]] to [[calc:g#1]].",
-            [_d(claim_id="g", operation="percentage_change", operands=[100, 125], result=25)],
-        )
-        self.assertEqual(result.claims, [])
-        self.assertIn("not a standalone numeric literal", result.rejected["g"])
-
-    def test_no_claims_and_no_placeholders_is_a_clean_empty_answer(self) -> None:
-        result = accept_extracted_calculations(_TEXT, _TEXT, [])
-        self.assertEqual((result.claims, result.rejected, result.error), ([], {}, None))
+    def test_a_malformed_claim_is_refused_not_raised(self) -> None:
+        result = accept_indexed_calculations(_TEXT, number_candidates(_TEXT), ["x", {"operation": "sum", "operands": "n1", "result": "n2"}])
+        self.assertEqual(sorted(result.rejected), [0, 1])
 
 
 # ---------------------------------------------------------------------------
@@ -111,24 +125,18 @@ _PILOT_TEXT = (
     "Year 1 and $\\$6250000$ in Year 2. Calculating the numerator gives a difference of $\\$1250000$. Thus, "
     "TechNova Inc. experienced a revenue growth of 25 percent from Year 1 to Year 2."
 )
-_PILOT_ANNOTATED = (
-    "Consider a hypothetical technology firm, TechNova Inc., which reported annual revenues of "
-    "$\\$[[calc:rev_diff#1]]$ in Year 1 and $\\$[[calc:rev_diff#0]]$ in Year 2. Calculating the numerator gives "
-    "a difference of $\\$[[calc:rev_diff]]$. Thus, TechNova Inc. experienced a revenue growth of "
-    "[[calc:growth]] percent from Year 1 to Year 2."
-)
-_PILOT_CLAIMS = [
-    {"claim_id": "rev_diff", "operation": "difference", "operands": [6250000, 5000000], "result": 1250000},
-    {"claim_id": "growth", "operation": "percentage_change", "operands": [5000000, 6250000], "result": 25},
+_PILOT_SPECS = [
+    _spec(_PILOT_TEXT, "difference", ["6250000", "5000000"], "1250000"),
+    _spec(_PILOT_TEXT, "percentage_change", ["5000000", "6250000"], "25"),
 ]
 
 
-def _extraction(*blocks: dict) -> str:
-    return json.dumps({"blocks": list(blocks)})
+def _answer(block_id: str, claims) -> dict:
+    return {"block_id": block_id, "claims": claims}
 
 
-def _answer(block_id: str, annotated, claims) -> dict:
-    return {"block_id": block_id, "annotated_content": annotated, "math_claims": claims}
+def _extraction(*answers: dict) -> str:
+    return json.dumps({"blocks": list(answers)})
 
 
 class _SystemPrompts:
@@ -160,31 +168,32 @@ def _saved(tmp: str, section: str = "sec") -> dict:
 
 
 class ExtractModeTextAgentTest(unittest.TestCase):
-    def test_the_writer_gets_no_declaration_protocol_and_the_extractor_declares_without_touching_the_text(self) -> None:
+    def test_the_writer_gets_no_declaration_protocol_and_the_extractor_never_touches_the_text(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            h = _extract_harness(
-                tmp,
-                [_response(_block("b1", _PILOT_TEXT)), _extraction(_answer("b1", _PILOT_ANNOTATED, _PILOT_CLAIMS))],
-            )
+            h = _extract_harness(tmp, [_response(_block("b1", _PILOT_TEXT)), _extraction(_answer("b1", _PILOT_SPECS))])
             h.draft("sec")
             saved = _saved(tmp)["b1"]
-            self.assertEqual(saved["content"], _PILOT_TEXT)  # not one character changed
-            self.assertEqual([c["claim_id"] for c in saved["math_claims"]], ["rev_diff", "growth"])
+            self.assertEqual(saved["content"], _PILOT_TEXT)
+            self.assertEqual(
+                [(c["operation"], c["operands"], c["result"]) for c in saved["math_claims"]],
+                [("difference", [6250000.0, 5000000.0], 1250000.0), ("percentage_change", [5000000.0, 6250000.0], 25.0)],
+            )
             self.assertEqual(saved["metadata"]["math_extraction"]["status"], "ok")
             self.assertEqual(h.text_agent.llm.systems, [EXTRACT_MODE_SYSTEM_PROMPT, CALC_EXTRACTION_SYSTEM_PROMPT])
+            self.assertIn("[n1=5000000]", h.llm.prompts[1])  # the extractor reads tagged numbers
             self.assertNotIn("[[calc:", EXTRACT_MODE_SYSTEM_PROMPT)
             self.assertNotIn("math_claims", EXTRACT_MODE_SYSTEM_PROMPT)
             self.assertIn("[[calc:", SYSTEM_PROMPT)  # inline mode unchanged
 
     def test_a_refused_answer_is_fed_back_and_the_corrected_one_accepted(self) -> None:
+        wrong = [_PILOT_SPECS[0], dict(_PILOT_SPECS[1], operands=[_PILOT_SPECS[1]["operands"][0]])]
         with tempfile.TemporaryDirectory() as tmp:
             h = _extract_harness(
                 tmp,
                 [
                     _response(_block("b1", _PILOT_TEXT)),
-                    # first answer rewrites a word of the text
-                    _extraction(_answer("b1", _PILOT_ANNOTATED.replace("Thus", "So"), _PILOT_CLAIMS)),
-                    _extraction(_answer("b1", _PILOT_ANNOTATED, _PILOT_CLAIMS)),
+                    _extraction(_answer("b1", wrong)),
+                    _extraction(_answer("b1", _PILOT_SPECS)),
                 ],
             )
             h.draft("sec")
@@ -192,47 +201,41 @@ class ExtractModeTextAgentTest(unittest.TestCase):
             self.assertEqual(len(saved["math_claims"]), 2)
             self.assertEqual(saved["metadata"]["math_extraction"]["chosen_attempt"], 2)
             self.assertIn("previous answer was refused", h.llm.prompts[2])
-            self.assertIn("changes the text", h.llm.prompts[2])
+            self.assertIn("needs exactly 2 operand(s)", h.llm.prompts[2])
+            self.assertNotIn("math_claims_dropped", saved["metadata"])
 
-    def test_claims_still_refused_after_the_last_attempt_are_reported_as_dropped(self) -> None:
-        bad = [_PILOT_CLAIMS[0], dict(_PILOT_CLAIMS[1], result=26)]  # text shows 25
+    def test_a_worse_retry_does_not_replace_the_better_first_answer(self) -> None:
+        partly = [_PILOT_SPECS[0], dict(_PILOT_SPECS[1], result="n99")]  # 1 of 2 accepted
         with tempfile.TemporaryDirectory() as tmp:
             h = _extract_harness(
                 tmp,
                 [
                     _response(_block("b1", _PILOT_TEXT)),
-                    _extraction(_answer("b1", _PILOT_ANNOTATED, bad)),
-                    _extraction(_answer("b1", _PILOT_ANNOTATED, bad)),
+                    _extraction(_answer("b1", partly)),
+                    _extraction(_answer("b1", [dict(s, result="n99") for s in _PILOT_SPECS])),  # 0 accepted
                 ],
             )
             h.draft("sec")
-            h.runtime.verify_and_repair_section("sec")
             saved = _saved(tmp)["b1"]
-            self.assertEqual([c["claim_id"] for c in saved["math_claims"]], ["rev_diff"])
-            dropped = saved["metadata"]["math_claims_dropped"]
+            self.assertEqual([c["operation"] for c in saved["math_claims"]], ["difference"])
+            self.assertEqual(saved["metadata"]["math_extraction"]["chosen_attempt"], 1)
+            self.assertEqual(saved["metadata"]["math_claims_dropped"]["claims"], [partly[1]])
+
+    def test_claims_still_refused_after_the_last_attempt_are_reported_as_dropped(self) -> None:
+        bad = [_PILOT_SPECS[0], dict(_PILOT_SPECS[1], result="n99")]
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _extract_harness(
+                tmp,
+                [_response(_block("b1", _PILOT_TEXT)), _extraction(_answer("b1", bad)), _extraction(_answer("b1", bad))],
+            )
+            h.draft("sec")
+            h.runtime.verify_and_repair_section("sec")
+            dropped = _saved(tmp)["b1"]["metadata"]["math_claims_dropped"]
             self.assertTrue(dropped["reason"].startswith("extraction: "))
-            self.assertEqual([c["claim_id"] for c in dropped["claims"]], ["growth"])
             summary = h.runtime.summary()
             self.assertEqual((summary.claims_pass, summary.claims_dropped), (1, 1))
             self.assertIn("math_claims_dropped", {u.kind for u in summary.unresolved})
             self.assertFalse(summary.verified)
-
-    def test_a_worse_retry_does_not_replace_the_better_first_answer(self) -> None:
-        partly = [_PILOT_CLAIMS[0], dict(_PILOT_CLAIMS[1], result=26)]  # 1 of 2 accepted
-        with tempfile.TemporaryDirectory() as tmp:
-            h = _extract_harness(
-                tmp,
-                [
-                    _response(_block("b1", _PILOT_TEXT)),
-                    _extraction(_answer("b1", _PILOT_ANNOTATED, partly)),
-                    _extraction(_answer("b1", _PILOT_ANNOTATED.replace("Thus", "So"), _PILOT_CLAIMS)),  # 0 accepted
-                ],
-            )
-            h.draft("sec")
-            saved = _saved(tmp)["b1"]
-            self.assertEqual([c["claim_id"] for c in saved["math_claims"]], ["rev_diff"])
-            self.assertEqual(saved["metadata"]["math_extraction"]["chosen_attempt"], 1)
-            self.assertEqual([c["claim_id"] for c in saved["metadata"]["math_claims_dropped"]["claims"]], ["growth"])
 
     def test_no_usable_answer_is_a_failed_extraction_and_never_reads_as_no_calculation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -247,7 +250,16 @@ class ExtractModeTextAgentTest(unittest.TestCase):
             self.assertEqual([u.kind for u in summary.unresolved], ["math_extraction_failed"])
             self.assertFalse(summary.verified)
 
-    def test_a_block_without_digits_costs_no_extraction_call(self) -> None:
+    def test_an_answer_with_no_calculation_is_a_clean_ok(self) -> None:
+        text = "Model error is measured on 1000 new samples."
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _extract_harness(tmp, [_response(_block("b1", text)), _extraction(_answer("b1", []))])
+            h.draft("sec")
+            saved = _saved(tmp)["b1"]
+            self.assertEqual(saved["math_claims"], [])
+            self.assertEqual(saved["metadata"]["math_extraction"]["status"], "ok")
+
+    def test_a_block_without_numbers_costs_no_extraction_call(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = _extract_harness(tmp, [_response(_block("b1", "Growth is the change over the previous year."))])
             h.draft("sec")
@@ -260,11 +272,10 @@ class ExtractModeTextAgentTest(unittest.TestCase):
                 tmp,
                 [
                     # the writer falls back to the old protocol: a placeholder cannot be rendered
-                    _response(_block("b1", _SUM_TEXT, math_claims=[{"claim_id": "tot", "operation": "sum",
-                                                                    "operands": [12, 15, 8], "result": 35}])),
+                    _response(_block("b1", "The parts 12 + 15 + 8 add up to [[calc:tot]] in total.", math_claims=[
+                        {"claim_id": "tot", "operation": "sum", "operands": [12, 15, 8], "result": 35}])),
                     _response(_block("b1", "The parts 12 + 15 + 8 add up to 35 in total.")),
-                    _extraction(_answer("b1", _SUM_TEXT, [{"claim_id": "tot", "operation": "sum",
-                                                          "operands": [12, 15, 8], "result": 35}])),
+                    _extraction(_answer("b1", [{"operation": "sum", "operands": ["n1", "n2", "n3"], "result": "n4"}])),
                 ],
             )
             h.draft("sec")
@@ -280,48 +291,40 @@ class ExtractModeTextAgentTest(unittest.TestCase):
 
 class ExtractModeRuntimeTest(unittest.TestCase):
     def test_wrong_arithmetic_in_the_written_text_fails_and_is_repaired_at_claim_level(self) -> None:
-        wrong = "The parts 12 + 15 + 8 add up to 36 in total."
-        claim = {"claim_id": "tot", "operation": "sum", "operands": [12, 15, 8], "result": 36}
         with tempfile.TemporaryDirectory() as tmp:
             h = _extract_harness(
                 tmp,
                 [
-                    _response(_block("b1", wrong)),
-                    _extraction(_answer("b1", _SUM_TEXT, [claim])),
-                    _claim_reply(dict(claim, result=35)),
+                    _response(_block("b1", _SUM)),
+                    _extraction(_answer("b1", [_spec(_SUM, "sum", ["12", "15", "8"], "36")])),
+                    _claim_reply({"claim_id": "c1", "operation": "sum", "operands": [12, 15, 8], "result": 35}),
                 ],
             )
             h.draft("sec")
             h.runtime.verify_and_repair_section("sec")
             summary = h.runtime.finalize()
-            saved = _saved(tmp)["b1"]
-            self.assertEqual(saved["content"], "The parts 12 + 15 + 8 add up to 35 in total.")
+            self.assertEqual(_saved(tmp)["b1"]["content"], "The parts 12 + 15 + 8 add up to 35 in total.")
             self.assertEqual((summary.claims_pass, summary.claims_fail), (1, 0))
             self.assertEqual(summary.repairs_succeeded, 1)
             self.assertTrue(summary.verified)
 
     def test_a_regenerated_block_is_extracted_again_and_only_it(self) -> None:
+        second = "The parts 10 + 15 + 8 add up to 33 in total."
         with tempfile.TemporaryDirectory() as tmp:
             h = _extract_harness(
                 tmp,
                 [
-                    _response(_block("b1", _PILOT_TEXT), _block("b2", "The parts 12 + 15 + 8 add up to 35 in total.")),
-                    _extraction(
-                        _answer("b1", _PILOT_ANNOTATED, _PILOT_CLAIMS),
-                        _answer("b2", _SUM_TEXT, [{"claim_id": "tot", "operation": "sum",
-                                                   "operands": [12, 15, 8], "result": 35}]),
-                    ),
-                    _response(_block("b2", "The parts 10 + 15 + 8 add up to 33 in total.")),
-                    _extraction(_answer("b2", _SUM_TEXT, [{"claim_id": "tot", "operation": "sum",
-                                                          "operands": [10, 15, 8], "result": 33}])),
+                    _response(_block("b1", _PILOT_TEXT), _block("b2", _SUM)),
+                    _extraction(_answer("b1", _PILOT_SPECS), _answer("b2", [_spec(_SUM, "sum", ["12", "15", "8"], "36")])),
+                    _response(_block("b2", second)),
+                    _extraction(_answer("b2", [_spec(second, "sum", ["10", "15", "8"], "33")])),
                 ],
                 sections={"sec": ["b1", "b2"]},
             )
             h.draft("sec")
             h.text_agent.regenerate_blocks("sec", "b2", "rewrite it", h.graph, "req", output_dir=tmp)
-            last_extraction_prompt = h.llm.prompts[3]
-            self.assertIn('"block_id": "b2"', last_extraction_prompt)
-            self.assertNotIn('"block_id": "b1"', last_extraction_prompt)
+            self.assertIn("<<<BLOCK b2>>>", h.llm.prompts[3])
+            self.assertNotIn("<<<BLOCK b1>>>", h.llm.prompts[3])
             saved = _saved(tmp)
             self.assertEqual(saved["b2"]["math_claims"][0]["operands"], [10.0, 15.0, 8.0])
             self.assertEqual(len(saved["b1"]["math_claims"]), 2)  # kept from the first draft

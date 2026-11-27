@@ -645,140 +645,132 @@ def drop_declarations(content: str, claims: List[DeclaredCalculation]) -> Droppe
     return DroppedDeclarations(content=replaced, errors=[])
 
 
+class NumberCandidate(BaseModel):
+    """One number literal of a block, numbered for the calculation extractor."""
+
+    ref: str  # "n1", "n2", ... in text order
+    text: str
+    value: float
+    offset: int
+    line: int
+
+
+#: A plain number literal: not glued to a word, a dot, a comma or another
+#: digit on the left, and not followed by a decimal point+digit or a
+#: thousands group on the right (``1,000,000`` is not a candidate at all).
+_CANDIDATE_NUMBER = re.compile(r"(?<![\w.,])-?\d+(?:\.\d+)?(?![\d.]\d|,\d{3})")
+
+
+def number_candidates(content: str) -> List[NumberCandidate]:
+    """Every plain number literal of ``content``, numbered in text order.
+    A candidate finder only (the extractor says which numbers play which
+    role; acceptance checks it): it never decides that a number is a
+    calculation."""
+    out: List[NumberCandidate] = []
+    for match in _CANDIDATE_NUMBER.finditer(content):
+        try:
+            value = float(match.group(0))
+        except ValueError:
+            continue
+        out.append(
+            NumberCandidate(
+                ref=f"n{len(out) + 1}", text=match.group(0), value=value, offset=match.start(),
+                line=content.count("\n", 0, match.start()) + 1,
+            )
+        )
+    return out
+
+
+def tagged_text(content: str, candidates: List[NumberCandidate]) -> str:
+    """``content`` with each candidate shown as ``[n3=1000000]`` -- what the
+    extractor reads. Never stored, never rendered."""
+    pieces: List[str] = []
+    cursor = 0
+    for c in candidates:
+        pieces.append(content[cursor:c.offset])
+        pieces.append(f"[{c.ref}={c.text}]")
+        cursor = c.offset + len(c.text)
+    pieces.append(content[cursor:])
+    return "".join(pieces)
+
+
 class ExtractedCalculations(BaseModel):
-    """Result of ``accept_extracted_calculations``. ``claims`` are the
-    accepted claims, anchored in the ORIGINAL text (which is never changed);
-    ``rejected`` maps each refused claim id to why."""
+    """Result of ``accept_indexed_calculations``: the accepted claims
+    (anchored in the unchanged text) and, per refused claim, why."""
 
     claims: List[DeclaredCalculation] = Field(default_factory=list)
+    #: index of the claim in the extractor's answer -> reason
     rejected: dict = Field(default_factory=dict)
-    #: a reason no claim at all could be considered (the annotation is unusable)
-    error: Optional[str] = None
 
 
-#: What may stand under a placeholder in the original text: one plain number
-#: literal, exactly as ``format_rendered_number`` writes one (no thousands
-#: separator, no exponent).
-_NUMBER_UNDER_PLACEHOLDER = re.compile(r"-?\d+(?:\.\d+)?")
-
-
-def _align_annotation(original: str, annotated: str) -> tuple:
-    """Map every placeholder of ``annotated`` to the number literal it
-    replaced in ``original``. The annotation must be ``original`` with some
-    number literals replaced by placeholders and NOTHING else changed.
-    Returns ``(surfaces, None)`` -- one original literal per placeholder, in
-    order -- or ``(None, reason)``."""
-    surfaces: List[str] = []
-    pos_o = pos_a = 0
-    for match in PLACEHOLDER_PATTERN.finditer(annotated):
-        literal = annotated[pos_a:match.start()]
-        if not original.startswith(literal, pos_o):
-            return None, "the annotation changes the text " + _first_difference(original[pos_o:], literal, pos_o)
-        pos_o += len(literal)
-        number = _NUMBER_UNDER_PLACEHOLDER.match(original, pos_o)
-        if number is None:
-            return None, (
-                f"{match.group(0)} stands where the original has no plain number: "
-                f"{original[max(0, pos_o - 20):pos_o + 20]!r}"
-            )
-        surfaces.append(number.group(0))
-        pos_o, pos_a = number.end(), match.end()
-    if original[pos_o:] != annotated[pos_a:]:
-        return None, "the annotation changes the text " + _first_difference(original[pos_o:], annotated[pos_a:], pos_o)
-    return surfaces, None
-
-
-def _first_difference(a: str, b: str, base: int = 0) -> str:
-    i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
-    return (
-        f"at offset {base + i}: the original has {a[max(0, i - 20):i + 20]!r}, "
-        f"the annotation gives {b[max(0, i - 20):i + 20]!r}"
-    )
-
-
-def _fill_except(annotated: str, surfaces: List[str], keep: set) -> str:
-    """``annotated`` with every placeholder of a claim not in ``keep`` put
-    back to the original number it replaced."""
-    counter = iter(range(len(surfaces)))
-
-    def fill(match: "re.Match[str]") -> str:
-        index = next(counter)
-        return match.group(0) if match.group(1) in keep else surfaces[index]
-
-    return PLACEHOLDER_PATTERN.sub(fill, annotated)
-
-
-def accept_extracted_calculations(
-    original: str, annotated: str, claims: List[DeclaredCalculation]
+def accept_indexed_calculations(
+    content: str, candidates: List[NumberCandidate], specs: List[dict]
 ) -> ExtractedCalculations:
-    """Deterministic acceptance of a calculation extractor's answer (user
+    """Deterministic acceptance of the calculation extractor's answer (user
     decision 2026-11-27: writing and declaring are separate steps).
 
-    The extractor returns ``annotated`` -- the finished block text with the
-    numbers of each calculation replaced by ``[[calc:...]]`` placeholders --
-    and the claims. First the annotation must be the original with only
-    number literals replaced (``_align_annotation``); otherwise nothing is
-    accepted. Then a claim is accepted only if rendering the annotation
-    with it reproduces ``original`` EXACTLY, every other placeholder being
-    put back to the number it replaced. So an accepted claim's anchors sit
-    on numbers the original really shows, its declared operands/result ARE
-    those numbers, and the text is never changed by this step. All existing
-    render rules apply unchanged (result standalone, every operand placed
-    or shared, ...).
+    The extractor never copies or edits the text. It answers, per
+    calculation, an ``operation``, the candidate refs of its ``operands`` in
+    order and the ref of its ``result`` (``number_candidates`` numbered every
+    plain literal). The claim is then built here, from the text itself:
+    operands and result ARE the values of those literals, the result's
+    ``decimals`` is the number of fractional digits it is written with, and
+    the anchors are the literals' positions. So a declaration can never
+    disagree with the page, and the text is never changed.
 
-    Claims are tried in order and kept greedily: each is accepted together
-    with the ones already accepted, so a claim whose operand is shown only
-    by a rejected claim's placeholder is rejected too (conservative)."""
-    surfaces, misaligned = _align_annotation(original, annotated)
-    if misaligned is not None:
-        return ExtractedCalculations(rejected={c.claim_id: misaligned for c in claims}, error=misaligned)
-    if not claims:
-        if surfaces:
-            return ExtractedCalculations(error="placeholders were written but no claim was declared")
-        return ExtractedCalculations()
-    seen: set = set()
-    duplicates = {c.claim_id for c in claims if c.claim_id in seen or seen.add(c.claim_id)}
-    if duplicates:
-        reason = f"duplicate claim_id(s) {sorted(duplicates)}"
-        return ExtractedCalculations(rejected={c.claim_id: reason for c in claims}, error=reason)
-    declared_ids = {c.claim_id for c in claims}
-    undeclared = sorted({m.group(1) for m in PLACEHOLDER_PATTERN.finditer(annotated)} - declared_ids)
-    if undeclared:
-        reason = f"placeholders name undeclared claim(s) {undeclared}"
-        return ExtractedCalculations(rejected={c.claim_id: reason for c in claims}, error=reason)
-    kept: List[DeclaredCalculation] = []
+    A claim is refused when: a ref does not exist; the operation or the
+    operand count is not supported; an operand literal is not written the
+    way the checker renders it (``0.40``, ``007``) or the result does not
+    satisfy the existing render rules (not a standalone literal, e.g.
+    directly followed by ``\\%``) -- ``verify_declared_anchors`` is the
+    final check, the same one every stored claim must pass."""
+    by_ref = {c.ref: c for c in candidates}
+    accepted: List[DeclaredCalculation] = []
     rejected: dict = {}
-    accepted_claims: List[DeclaredCalculation] = []
-    for claim in claims:
-        invalid = [e.message for e in _validate_claims([claim])]
-        if invalid:
-            rejected[claim.claim_id] = "; ".join(invalid)
-            continue
-        trial = kept + [claim]
-        text = _fill_except(annotated, surfaces, {c.claim_id for c in trial})
-        rendered = render_declared_calculations(text, [c.model_copy(deep=True) for c in trial])
-        if not rendered.rendered:
-            own = [e.message for e in rendered.errors if e.claim_id in (None, claim.claim_id)]
-            rejected[claim.claim_id] = "; ".join(own or [e.message for e in rendered.errors])
-            continue
-        if rendered.content != original:
-            shown = []
-            for match, surface in zip(PLACEHOLDER_PATTERN.finditer(annotated), surfaces):
-                if match.group(1) != claim.claim_id:
-                    continue
-                index = None if match.group(2) is None else int(match.group(2))
-                declared = _rendered_text(claim, index)
-                if declared != surface:
-                    shown.append(f"{match.group(0)} is declared as {declared} but the text shows {surface}")
-            rejected[claim.claim_id] = (
-                ("; ".join(shown) if shown else "the annotation does not reproduce the original text "
-                 + _first_difference(original, rendered.content))
-                + " -- declare exactly the numbers the text shows"
+    for index, spec in enumerate(specs):
+        try:
+            if not isinstance(spec, dict):
+                raise ValueError("a claim must be a JSON object")
+            operation = spec.get("operation")
+            operand_refs = spec.get("operands")
+            result_ref = spec.get("result")
+            if not isinstance(operand_refs, list) or not all(isinstance(r, str) for r in operand_refs):
+                raise ValueError("operands must be a list of number refs like \"n3\"")
+            if not isinstance(result_ref, str):
+                raise ValueError("result must be one number ref like \"n5\"")
+            missing = [r for r in operand_refs + [result_ref] if r not in by_ref]
+            if missing:
+                raise ValueError(f"unknown number ref(s) {missing}")
+            if result_ref in operand_refs:
+                raise ValueError("the result cannot also be one of its operands")
+            result = by_ref[result_ref]
+            decimals = len(result.text.split(".", 1)[1]) if "." in result.text else 0
+            claim = DeclaredCalculation(
+                claim_id=f"c{len(accepted) + 1}",
+                operation=str(operation),
+                operands=[by_ref[r].value for r in operand_refs],
+                result=result.value,
+                decimals=decimals,
+                result_anchors=[MathAnchor(line=result.line, offset=result.offset)],
+                operand_anchors=[[MathAnchor(line=by_ref[r].line, offset=by_ref[r].offset)] for r in operand_refs],
             )
+            problems = [e.message for e in _validate_claims([claim])]
+            for r in operand_refs:
+                shown = by_ref[r].text
+                if format_rendered_number(by_ref[r].value) != shown:
+                    problems.append(
+                        f"operand {r} is written {shown!r}, which the checker cannot anchor (it writes "
+                        f"{format_rendered_number(by_ref[r].value)!r}); leave this calculation out"
+                    )
+            if not problems:
+                problems = verify_declared_anchors(content, [claim])
+            if problems:
+                raise ValueError("; ".join(problems))
+        except ValueError as exc:
+            rejected[index] = str(exc)
             continue
-        kept = trial
-        accepted_claims = rendered.claims
-    return ExtractedCalculations(claims=accepted_claims, rejected=rejected)
+        accepted.append(claim)
+    return ExtractedCalculations(claims=accepted, rejected=rejected)
 
 
 #: Bumped whenever rendering/anchoring rules change, so a persisted record is
