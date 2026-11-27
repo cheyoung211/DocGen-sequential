@@ -611,6 +611,10 @@ class PipelineRunTest(unittest.TestCase):
         pipeline.dependency_verification_enabled = False
         pipeline.max_math_repair_rounds = 2
         pipeline.math_time_budget_s = None
+        # B4 pins the legacy loops (verify_and_repair_section after each
+        # draft, a run log of CHECK calls only); controller mode, the default
+        # since 2026-11-27, has its own tests in test_controller_mode.py
+        pipeline.execution_mode = "legacy"
         return pipeline, assembler
 
     def test_run_repairs_a_wrong_calculation_before_assembly_and_logs_it(self) -> None:

@@ -477,9 +477,10 @@ def _redraft_stale_dependents_until_settled(
 
 
 class DocGenPipeline:
-    # Class-level defaults: tests (and any caller) that build a pipeline
-    # without __init__ keep the legacy behavior unchanged.
-    execution_mode: str = "legacy"
+    # Class-level defaults, the same as __init__'s, for callers (tests) that
+    # build a pipeline without __init__. Controller mode is the default
+    # (user decision 2026-11-27); "legacy" keeps the runtime's fixed loops.
+    execution_mode: str = "controller"
     controller_policy: str = "rule"
     _controller_runner: Optional["ControllerModeRunner"] = None
 
@@ -499,7 +500,7 @@ class DocGenPipeline:
                  math_time_budget_s: Optional[float] = None,
                  dependency_verification_enabled: bool = True,
                  calc_declaration_mode: str = "extract",
-                 execution_mode: str = "legacy",
+                 execution_mode: str = "controller",
                  controller_policy: str = "rule"):
 
         # 'none' disables image generation entirely for this run: no image
@@ -1247,10 +1248,10 @@ def main():
              "context and the dependency-aware drafting order (C2) stay as they are.",
     )
     parser.add_argument(
-        "--execution-mode", choices=("legacy", "controller"), default="legacy",
-        help="Who decides checking, repair and re-verification after the first draft (I1): 'legacy' -- the "
-             "math/dependency runtime's fixed loops; 'controller' -- a LangGraph controller episode (rule-based "
-             "policy) over the same store, checker, constraint set, routing and repair execution.",
+        "--execution-mode", choices=("legacy", "controller"), default="controller",
+        help="Who decides checking, repair and re-verification after the first draft (I1): 'controller' "
+             "(default) -- a LangGraph controller episode over the same store, checker, constraint set, routing "
+             "and repair execution; 'legacy' -- the math/dependency runtime's fixed loops.",
     )
     parser.add_argument(
         "--controller-policy", choices=("rule", "llm"), default="rule",

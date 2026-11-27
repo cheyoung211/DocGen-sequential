@@ -276,5 +276,44 @@ class CheckThatCannotRunTest(unittest.TestCase):
             self.assertFalse(summary.verified)
 
 
+class DefaultModeTest(unittest.TestCase):
+    """Controller mode is the default (user decision 2026-11-27)."""
+
+    def test_the_pipeline_defaults_to_the_rule_controller(self) -> None:
+        import inspect
+
+        from scripts.run_full_pipeline import DocGenPipeline
+
+        parameters = inspect.signature(DocGenPipeline.__init__).parameters
+        self.assertEqual(parameters["execution_mode"].default, "controller")
+        self.assertEqual(parameters["controller_policy"].default, "rule")
+        # a pipeline built without __init__ (as the tests do) gets the same
+        self.assertEqual((DocGenPipeline.execution_mode, DocGenPipeline.controller_policy), ("controller", "rule"))
+
+    def test_a_crashing_episode_does_not_abort_generation_and_reads_as_unverified(self) -> None:
+        from test.test_math_pilot import _pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp, [_response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(35)]))], {"src": ["s1"]})
+            assembled = []
+            pipeline.assembler.assemble = lambda *a, **k: assembled.append(True)
+
+            def boom(self, label):
+                raise RuntimeError("injected controller bug")
+
+            original = ControllerModeRunner.run_episode
+            ControllerModeRunner.run_episode = boom
+            try:
+                pipeline.run("write it", "run1", iterations=1)
+            finally:
+                ControllerModeRunner.run_episode = original
+            self.assertEqual(assembled, [True])  # generation still completed
+            metadata = json.loads((Path(tmp) / "run1" / "run_result.json").read_text())["additional_verifier_metadata"]
+            self.assertEqual(metadata["execution_mode"], "controller")
+            summary = metadata["math_verification_summary"]
+            self.assertFalse(summary["verified"])
+            self.assertIn("check_not_executed", {u["kind"] for u in summary["unresolved"]})
+
+
 if __name__ == "__main__":
     unittest.main()

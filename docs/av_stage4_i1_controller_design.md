@@ -319,3 +319,22 @@ no_trigger arm(계산 검사 꺼짐, 인용 검사 켜짐): 완료 8/8, episode 
 - 견해: 지금 설정에서는 규칙 policy를 기본값으로 둔다. 검사 범위와 수리 방식이 고정되어 있고 예산 상한도 없다. 그래서
   LLM이 결과를 좋게 바꿀 수 있는 선택지가 거의 없다. LLM policy는 예산이 빠듯해 수리 대상을 골라야 하는 설정을 위한
   실험 옵션으로 남긴다.
+
+## 12. 사용자 결정: controller 모드를 기본값으로 (2026-11-27)
+
+- 기본 실행 모드를 `controller`로, 기본 policy를 `rule`로 바꿨다. §2.1에서는 legacy를 기본값으로 두었었다.
+  - 바꾼 곳: `DocGenPipeline(execution_mode="controller")`, `__init__` 없이 만든 객체의 class 기본값,
+    `run_full_pipeline.py --execution-mode`, `run_math_pilot.py --execution-mode`.
+  - legacy는 `--execution-mode legacy`로 계속 쓸 수 있다.
+- 기본값을 바꾸자 테스트 4개가 실패했다. 모두 legacy의 내부 순서나 함수를 전제한 테스트였다. 하나씩 확인했다.
+  - pilot orchestration 테스트: scripted 응답이 legacy 순서였다. legacy는 섹션을 쓰자마자 수리하고, controller는 초안을
+    다 쓴 뒤에 수리한다. 그래서 수리 응답이 다른 섹션의 초안으로 쓰였다. `_responses(mode=)`로 두 순서를 모두 낼 수 있게
+    했고, 기본은 controller 순서다. controller 순서로 주면 수리·검증이 정상이다.
+  - B4 pipeline 테스트 2개: run log에 CHECK만 있다는 것, `verify_and_repair_section`에 넣은 버그를 전제한다. legacy를
+    고정하는 테스트이므로 `execution_mode="legacy"`를 명시했다.
+  - legacy run에 policy가 기록되지 않는다는 테스트: legacy를 명시했다.
+- 추가한 테스트 (`test_controller_mode.py::DefaultModeTest`)
+  - 기본값이 controller/rule인지 확인한다.
+  - controller episode가 예외로 죽어도 생성은 끝까지 가고, 요약은 미검증(`check_not_executed`)으로 남는지 확인한다.
+    legacy의 같은 보장을 controller 모드에서 확인하는 테스트다.
+- 전체 1501 통과 / 50 실패. 실패 50개는 기준선과 같다.

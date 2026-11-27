@@ -963,9 +963,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
              "inline: the writer declares them with placeholders (the B5/2026-11-26 pilots).",
     )
     parser.add_argument(
-        "--execution-mode", choices=("legacy", "controller"), default="legacy",
-        help="legacy: the runtime's fixed loops decide checking/repair; controller: a LangGraph controller "
-             "episode decides (I1). Same in both arms.",
+        "--execution-mode", choices=("legacy", "controller"), default="controller",
+        help="controller (default): a LangGraph controller episode decides checking/repair (I1); legacy: the "
+             "runtime's fixed loops decide. Same in both arms.",
     )
     parser.add_argument(
         "--controller-policy", choices=("rule", "llm"), default="rule",

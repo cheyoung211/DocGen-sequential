@@ -99,18 +99,23 @@ _DEPENDENCIES = {"tgt": ["src"]}
 _O1 = _SUM_TEXT + " Plus 7 and 9 give 16."
 
 
-def _responses(*o1_attempts: float) -> List[str]:
+def _responses(*o1_attempts: float, mode: str = "controller") -> List[str]:
     """Scripted replies in the ORDER THE PIPELINE ASKS for them: ``src``,
     then ``other`` (no dependency, so it is drafted before ``tgt``, which
     waits for ``src``), then ``tgt``. ``other``'s attempts are the totals it
-    states in turn (the first is its draft, the rest are claim-level repairs)."""
+    states in turn (the first is its draft, the rest are claim-level repairs):
+    in controller mode (the default) the repairs come after every draft, in
+    legacy mode right after ``other``'s own draft."""
     attempts = o1_attempts or (35,)
-    return (
-        [_response(_block("s1", "Let $n = 10$ samples.", shared_values=[_DEFINE_N]))]
-        + [_response(_block("o1", _O1, math_claims=[_sum_claim(attempts[0])]))]
-        + [_claim_reply(_sum_claim(total)) for total in attempts[1:]]
-        + [_response(_block("t1", "With $n = 10$ we proceed.", shared_values=[_USE_N]))]
-    )
+    drafts = [
+        _response(_block("s1", "Let $n = 10$ samples.", shared_values=[_DEFINE_N])),
+        _response(_block("o1", _O1, math_claims=[_sum_claim(attempts[0])])),
+        _response(_block("t1", "With $n = 10$ we proceed.", shared_values=[_USE_N])),
+    ]
+    repairs = [_claim_reply(_sum_claim(total)) for total in attempts[1:]]
+    if mode == "legacy":
+        return drafts[:2] + repairs + drafts[2:]
+    return drafts + repairs
 
 
 class AnalyzeRunTest(unittest.TestCase):

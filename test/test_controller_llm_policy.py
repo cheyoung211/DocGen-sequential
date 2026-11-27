@@ -230,6 +230,7 @@ class PipelineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pipeline = _pipeline(tmp, [_response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(35)]))], {"src": ["s1"]})
             pipeline.dependency_verification_enabled = False
+            pipeline.execution_mode = "legacy"
             pipeline.assembler.assemble = lambda *a, **k: None
             pipeline.run("write it", "run1", iterations=1)
             metadata = json.loads((Path(tmp) / "run1" / "run_result.json").read_text())["additional_verifier_metadata"]
