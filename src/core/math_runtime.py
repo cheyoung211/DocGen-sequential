@@ -87,7 +87,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -592,7 +592,10 @@ class MathVerificationRuntime:
     # mirror
     # ------------------------------------------------------------------
 
-    def sync_section(self, node_id: str, *, new_section_version: bool = False) -> bool:
+    def sync_section(
+        self, node_id: str, *, new_section_version: bool = False, mirror_blocks: bool = True,
+        mirror_section: bool = True,
+    ) -> bool:
         """Mirror the section's persisted blocks into the store. A BLOCK
         version is written only when its content changed (an untouched
         block keeps its verdict). The SECTION version is written when its
@@ -600,7 +603,13 @@ class MathVerificationRuntime:
         was just (re)drafted -- a redraft that happens to produce identical
         text is still a new production built from the CURRENT sources, and
         must clear the staleness a changed source put on it. Returns
-        ``False`` when there is nothing persisted to mirror."""
+        ``False`` when there is nothing persisted to mirror.
+
+        ``mirror_blocks``/``mirror_section`` (controller mode, I1): a repair
+        executed by the controller's repair executor writes the repaired
+        artifact's version itself, so the producer mirrors only the OTHER
+        level -- the owning section after a block repair, the blocks after a
+        section redraft -- and every change is still written exactly once."""
         path = self._sections_dir / f"{node_id}.blocks.json"
         if not path.is_file():
             return False
@@ -619,6 +628,8 @@ class MathVerificationRuntime:
             if block.block_id is None:
                 continue
             self._block_section[block.block_id] = node_id
+            if not mirror_blocks:
+                continue
             content = block.model_dump_json()
             latest = self.store.latest(block.block_id)
             if latest is None or latest.content != content:
@@ -635,17 +646,13 @@ class MathVerificationRuntime:
         # forever. A section that read nothing from a source gets no edge to
         # it (its shared-value verdict is still invalidated by the source's
         # change through ``Evidence.input_versions``, which is independent).
-        node = self._graph.nodes.get(node_id)
-        recorded = (node.spec.get("dependency_versions_used") if node is not None else None) or []
-        source_refs: List[ArtifactRef] = []
-        for entry in recorded:
-            source = self.store.latest(str(entry.get("depends_on")))
-            if source is not None and source.ref.kind == ArtifactKind.SECTION:
-                source_refs.append(source.ref)
+        source_refs = self.section_source_refs(node_id)
 
         section_content = output.model_dump_json()
         latest_section = self.store.latest(node_id)
-        if latest_section is None or latest_section.content != section_content or new_section_version:
+        if mirror_section and (
+            latest_section is None or latest_section.content != section_content or new_section_version
+        ):
             self.store.add_version(
                 node_id, ArtifactKind.SECTION, content=section_content,
                 read_input_versions=source_refs, produced_by="mirror",
@@ -659,6 +666,19 @@ class MathVerificationRuntime:
             if self.verifier.last_report is not None:
                 self._coverage_by_section[node_id] = self.verifier.last_report
         return True
+
+    def section_source_refs(self, node_id: str) -> List[ArtifactRef]:
+        """The latest versions of the sections ``node_id`` recorded having
+        read (``spec["dependency_versions_used"]``) -- the inputs its
+        SECTION version is bound to."""
+        node = self._graph.nodes.get(node_id)
+        recorded = (node.spec.get("dependency_versions_used") if node is not None else None) or []
+        source_refs: List[ArtifactRef] = []
+        for entry in recorded:
+            source = self.store.latest(str(entry.get("depends_on")))
+            if source is not None and source.ref.kind == ArtifactKind.SECTION:
+                source_refs.append(source.ref)
+        return source_refs
 
     # ------------------------------------------------------------------
     # checks (all through the one ToolExecutor/MathVerifier)
@@ -871,7 +891,26 @@ class MathVerificationRuntime:
         ``"skipped"`` (not attempted: this block's repair budget is spent).
         The distinction matters to the callers' loops: a FAILED repair is a
         spent attempt, not a reason to stop trying while budget remains, and
-        a SKIPPED one is the only reason to stop."""
+        a SKIPPED one is the only reason to stop.
+
+        Legacy mode: the repair itself (``carry_out_route``), then the
+        mirror of the changed section and the redraft of its dependents --
+        the two follow-ups the controller mode leaves to the controller."""
+        result = self.carry_out_route(route)
+        if result == "repaired":
+            self.sync_section(route.section_id, new_section_version=True)
+            self._redraft_and_reverify_dependents(route.section_id)
+        return result
+
+    def carry_out_route(self, route: RepairRoute) -> str:
+        """The repair a route names, through the TextAgent call both modes
+        share (claim-level ``repair_claim`` for a declared-calculation FAIL
+        -- a re-declaration in extract mode --, ``regenerate_blocks`` with
+        the route's error code otherwise), with the per-(family, block)
+        repair budget, the counters, and the unresolved events. Writes
+        nothing to the store: the legacy path mirrors afterwards, the
+        controller mode's producer and repair executor do. Same return
+        values as ``_apply_route``."""
         key = (route.family, route.section_id, route.block_id)
         if self._repairs_per_block.get(key, 0) >= self._max_repair_rounds:
             self._note_if_budget_spent(route)
@@ -932,9 +971,150 @@ class MathVerificationRuntime:
         )
         if route.direction == "upstream":
             self._repairs_upstream += 1
-        self.sync_section(route.section_id, new_section_version=True)
-        self._redraft_and_reverify_dependents(route.section_id)
         return "repaired"
+
+    # ------------------------------------------------------------------
+    # controller mode (I1): the controller decides what to check and repair,
+    # the runtime supplies the same constraint set, routing and repair
+    # execution the legacy path uses
+    # ------------------------------------------------------------------
+
+    def checked_constraints(self, ref: ArtifactRef) -> List[Constraint]:
+        """Exactly the constraints the legacy path checks for ``ref``: a
+        BLOCK's declared calculations (math family on); a SECTION's
+        must_reference/must_precede obligations (dependency family on) and
+        its must_reuse/must_be_consistent_with obligations whose two sides
+        declared the value (math family on). Undeclared shared-value
+        obligations are not checked in either mode (the summary lists or
+        inherits them)."""
+        if ref.kind == ArtifactKind.BLOCK:
+            return list(self.math_provider(ref)) if self.math_checks_enabled else []
+        if ref.kind != ArtifactKind.SECTION or self.dependency_provider is None:
+            return []
+        wanted: Set[str] = set()
+        if self.dependency_checks_enabled:
+            wanted |= {self._obligation_key(o) for o in self._reference_obligations(ref.artifact_id)}
+        if self.math_checks_enabled:
+            declared, _ = self._declared_shared_value_obligations()
+            wanted |= {
+                self._obligation_key(o) for o in declared if o.matched_target_section_id == ref.artifact_id
+            }
+        return [c for c in self.dependency_provider(ref) if c.constraint_id in wanted]
+
+    def checked_context(self, ref: ArtifactRef) -> Dict[str, Any]:
+        if ref.kind == ArtifactKind.BLOCK:
+            return self.math_provider.context_for(ref)
+        if ref.kind == ArtifactKind.SECTION and self.dependency_provider is not None:
+            return self.dependency_provider.context_for(ref)
+        return {}
+
+    def constraint_family(self, constraint_id: str) -> str:
+        """``math`` for a declared calculation or a shared-value obligation,
+        ``dependency`` for a reference/order obligation -- the family whose
+        counters and summary a check belongs to, in both modes."""
+        if parse_math_constraint_id(constraint_id) is not None:
+            return FAMILY_MATH
+        if constraint_id in {self._obligation_key(o) for o in self._reference_obligations()}:
+            return FAMILY_DEPENDENCY
+        return FAMILY_MATH
+
+    def route_for(self, evidence: Evidence) -> Optional[RepairRoute]:
+        """The legacy routing for one live verdict, or ``None`` when it is
+        not actionable (PASS, a plain UNKNOWN, a must_precede FAIL, or no
+        block the router can name)."""
+        reference = {self._obligation_key(o): o for o in self._reference_obligations()}
+        obligation = reference.get(evidence.constraint_id)
+        if obligation is not None:
+            source = self._graph.nodes.get(obligation.matched_source_section_id or "")
+            return route_reference_failure(
+                evidence, obligation, self.store, source_title=source.title if source is not None else ""
+            )
+        actionable = evidence.outcome == CheckOutcome.FAIL or (
+            evidence.outcome == CheckOutcome.UNKNOWN and any(f.role == "source_ambiguity" for f in evidence.findings)
+        )
+        return route_failure(evidence, self.store, self._block_section) if actionable else None
+
+    def repair_budget_left(self, route: RepairRoute) -> bool:
+        return self._repairs_per_block.get((route.family, route.section_id, route.block_id), 0) < self._max_repair_rounds
+
+    def note_repair_budget_spent(self, route: RepairRoute) -> None:
+        self._note_if_budget_spent(route)
+
+    def block_content(self, block_id: str) -> Optional[str]:
+        """The block's persisted content, serialized exactly as the mirror
+        stores it."""
+        section_id = self._block_section.get(block_id)
+        if section_id is None:
+            return None
+        path = self._sections_dir / f"{section_id}.blocks.json"
+        try:
+            output = TextAgentOutput.model_validate_json(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+        block = next((b for b in output.blocks if b.block_id == block_id), None)
+        return block.model_dump_json() if block is not None else None
+
+    def section_content(self, section_id: str) -> Optional[str]:
+        path = self._sections_dir / f"{section_id}.blocks.json"
+        try:
+            return TextAgentOutput.model_validate_json(path.read_text(encoding="utf-8")).model_dump_json()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def redraft_section(self, section_id: str) -> bool:
+        """Redraft a section whose source changed after it was drafted (the
+        controller's counterpart of the legacy ``redraft_dependents``).
+        A failed redraft keeps the previous drafted state and is reported
+        unresolved, exactly like a failed repair."""
+        node = self._graph.nodes.get(section_id)
+        if node is None:
+            return False
+        previous_status, previous_content = node.status, node.content
+        try:
+            output = self._text_agent.process_node(
+                section_id, self._graph, self._request_id, output_dir=self._output_dir,
+                event_logger=self._event_logger, usage_sink=self._usage_sink,
+            )
+        except Exception as exc:  # noqa: BLE001
+            output, failure = None, f"{type(exc).__name__}: {exc}"
+        else:
+            failure = "process_node exhausted its attempts"
+        if output is None:
+            self._graph.update_node_status(section_id, previous_status, content=previous_content)
+            self._add_event(
+                UnresolvedItem(
+                    kind="repair_not_carried_out", artifact_id=section_id,
+                    detail=f"redraft after a source change failed: {failure}", family=FAMILY_ALL,
+                )
+            )
+            return False
+        return True
+
+    def absorb_tool_log(self, start: int) -> None:
+        """Count the CHECK calls logged since ``start`` (the controller's
+        own, and its repair executor's cascade re-checks) into the same
+        per-family counters the legacy path keeps in ``_run_check``: one
+        ledger, one definition of "a check was executed". A call whose
+        constraints span both families counts once in each."""
+        for entry in self.store.log.tool_calls[start:]:
+            call = entry.call
+            if not isinstance(call, CheckCall) or not call.constraints:
+                continue
+            families = {self.constraint_family(c.constraint_id) for c in call.constraints}
+            for family in families:
+                if not entry.observation.ok:
+                    self._events.append(
+                        UnresolvedItem(
+                            kind="check_not_executed", artifact_id=call.artifact.artifact_id,
+                            detail="CheckCall was not carried out: "
+                            + (entry.observation.error.message if entry.observation.error else "no output"),
+                            family=family,
+                        )
+                    )
+                    continue
+                self._checks_executed[family] += 1
+                if entry.observation.cost is not None:
+                    self._check_latency_s[family] += entry.observation.cost.latency_s
 
     def _repairs_succeeded(self, family: str) -> int:
         """Applied repairs of ``family`` whose NEXT verdict on the

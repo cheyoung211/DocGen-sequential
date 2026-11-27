@@ -340,6 +340,24 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
         "dependency_verifier_enabled": metadata.get("dependency_verifier_enabled"),
         "text_agent_prompt_hash": metadata.get("text_agent_prompt_hash"),
         "code_commit": metadata.get("code_commit"),
+        # I1: which mode decided checking/repair, and the controller's episodes
+        "execution_mode": metadata.get("execution_mode"),
+        "controller": _controller_totals(metadata.get("controller_episodes") or []),
+    }
+
+
+def _controller_totals(episodes: List[Dict[str, Any]]) -> Dict[str, Any]:
+    actions: Counter = Counter()
+    for episode in episodes:
+        actions.update(episode.get("actions") or {})
+    return {
+        "episodes": len(episodes),
+        "steps": sum(int(e.get("steps") or 0) for e in episodes),
+        "actions": dict(actions),
+        "finish_reasons": [e.get("finish_reason") for e in episodes],
+        "stop_reasons": [e.get("stop_reason") for e in episodes],
+        "registered_checks": sum(int(e.get("registered_checks") or 0) for e in episodes[-1:]),
+        "checks_with_live_verdict": sum(int(e.get("checks_with_live_verdict") or 0) for e in episodes[-1:]),
     }
 
 
@@ -804,6 +822,15 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                     "assembler_passes", "assembler_residual_matches", "final_tex_files", "final_tex_raw_markers",
                 )
             },
+            "controller": {
+                "runs_in_controller_mode": sum(1 for r in runs if r.get("execution_mode") == "controller"),
+                "episodes": sum((r.get("controller") or {}).get("episodes", 0) for r in runs),
+                "steps": sum((r.get("controller") or {}).get("steps", 0) for r in runs),
+                "actions": dict(sum((Counter((r.get("controller") or {}).get("actions") or {}) for r in runs), Counter())),
+                "finish_reasons": dict(Counter(
+                    reason for r in runs for reason in (r.get("controller") or {}).get("finish_reasons", [])
+                )),
+            },
             "markdown_final_tex_marker_lines": [
                 f"{r['request_id']}: {line}" for r in runs for line in (r.get("markdown") or {}).get("final_tex_marker_lines", [])
             ][:10],
@@ -924,6 +951,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="extract (default): the writer writes plain text, a separate call declares the calculations; "
              "inline: the writer declares them with placeholders (the B5/2026-11-26 pilots).",
     )
+    parser.add_argument(
+        "--execution-mode", choices=("legacy", "controller"), default="legacy",
+        help="legacy: the runtime's fixed loops decide checking/repair; controller: a LangGraph controller "
+             "episode decides (I1). Same in both arms.",
+    )
     args = parser.parse_args(argv)
 
     out_dir = Path(args.out_dir)
@@ -936,6 +968,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_math_repair_rounds=args.max_math_repair_rounds, math_time_budget_s=args.math_time_budget_s,
             dependency_verification_enabled=(args.dependency_verifier == "on"),
             calc_declaration_mode=args.calc_declaration_mode,
+            execution_mode=args.execution_mode,
         )
 
     config = {
@@ -944,6 +977,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "max_math_repair_rounds": args.max_math_repair_rounds, "math_time_budget_s": args.math_time_budget_s,
         "dependency_verifier": args.dependency_verifier,
         "calc_declaration_mode": args.calc_declaration_mode,
+        "execution_mode": args.execution_mode,
     }
     items = load_items(Path(args.dataset), args.ids)
     report = run_pilot(

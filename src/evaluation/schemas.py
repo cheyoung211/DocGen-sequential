@@ -309,6 +309,12 @@ class AdditionalVerifierRunMetadata(BaseModel):
     #: "inline" (the writer declares math_claims, B4) or "extract" (a separate
     #: extraction call does, 2026-11-27); None for runs recorded before it existed
     calc_declaration_mode: Optional[str] = None
+    #: I1: "legacy" (the runtime's fixed loops decide checking/repair) or
+    #: "controller" (a LangGraph controller episode decides); None before I1
+    execution_mode: Optional[str] = None
+    #: controller mode: one report per episode (steps, actions, finish
+    #: reason, unresolved artifacts, registered vs live-verdict checks)
+    controller_episodes: Optional[List[Dict[str, Any]]] = None
     planner_prompt_hash: Optional[str] = None
     text_agent_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)
     planner_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)

@@ -30,6 +30,7 @@ from src.agents.text_agent import DEFAULT_ENABLED_VALIDATORS, SYSTEM_PROMPT, Tex
 from src.agents.image_agent import ImageAgent
 from src.agents.latex_assembler import DEFAULT_ENABLED_ASSEMBLER_VALIDATORS, LatexAssembler
 from src.agents.latex_compiler import LatexCompiler
+from src.core.controller_mode import ControllerModeRunner
 from src.core.dependency_mapping import build_dependency_mapping_report
 from src.core.math_runtime import DependencyVerificationSummary, MathVerificationRuntime, MathVerificationSummary
 from src.dataset.schemas import BenchmarkItem
@@ -182,6 +183,8 @@ def _build_run_result(
     dependency_verifier_enabled: bool = False,
     dependency_verification_summary: Optional[DependencyVerificationSummary] = None,
     calc_declaration_mode: str = "inline",
+    execution_mode: str = "legacy",
+    controller_episodes: Optional[List[Dict[str, Any]]] = None,
 ) -> RunResult:
     """Assemble the full evaluation-layer RunResult for one request.
 
@@ -238,6 +241,8 @@ def _build_run_result(
             git_dirty=_git_is_dirty(),
             text_agent_prompt_hash=_text_agent_prompt_hash(calc_declaration_mode),
             calc_declaration_mode=calc_declaration_mode,
+            execution_mode=execution_mode,
+            controller_episodes=controller_episodes,
             planner_prompt_hash=_planner_prompt_hash(),
             text_agent_enabled_validators_snapshot=dict(text_agent_enabled_validators or {}),
             planner_enabled_validators_snapshot=dict(planner_enabled_validators or {}),
@@ -280,6 +285,8 @@ def _write_run_log(
     dependency_verifier_enabled: bool = False,
     dependency_verification_summary: Optional[DependencyVerificationSummary] = None,
     calc_declaration_mode: str = "inline",
+    execution_mode: str = "legacy",
+    controller_episodes: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """Persist one request's outcome to ``<project_dir>/run_result.json``.
 
@@ -314,6 +321,8 @@ def _write_run_log(
                 dependency_verifier_enabled=dependency_verifier_enabled,
                 dependency_verification_summary=dependency_verification_summary,
                 calc_declaration_mode=calc_declaration_mode,
+                execution_mode=execution_mode,
+                controller_episodes=controller_episodes,
             )
             project_dir.mkdir(parents=True, exist_ok=True)
             (project_dir / "run_result.json").write_text(
@@ -464,6 +473,11 @@ def _redraft_stale_dependents_until_settled(
 
 
 class DocGenPipeline:
+    # Class-level defaults: tests (and any caller) that build a pipeline
+    # without __init__ keep the legacy behavior unchanged.
+    execution_mode: str = "legacy"
+    _controller_runner: Optional["ControllerModeRunner"] = None
+
     def __init__(self,
                  planner_model: str,
                  text_model: str,
@@ -479,7 +493,8 @@ class DocGenPipeline:
                  max_math_repair_rounds: int = 2,
                  math_time_budget_s: Optional[float] = None,
                  dependency_verification_enabled: bool = True,
-                 calc_declaration_mode: str = "extract"):
+                 calc_declaration_mode: str = "extract",
+                 execution_mode: str = "legacy"):
 
         # 'none' disables image generation entirely for this run: no image
         # model is loaded, and the planner is instructed (and validated) to
@@ -498,6 +513,14 @@ class DocGenPipeline:
         # this actually does per provider (Gemini: real seed; OpenAI: no
         # seed support, forced temperature=0 instead).
         self.seed = seed
+        # I1: who decides checking/repair/re-verification after the first
+        # draft -- "legacy" (the runtime's fixed loops) or "controller" (a
+        # LangGraph controller episode over the same store, checker,
+        # provider, routing and repair execution; src/core/controller_mode.py)
+        if execution_mode not in ("legacy", "controller"):
+            raise ValueError(f"execution_mode must be 'legacy' or 'controller', got {execution_mode!r}")
+        self.execution_mode = execution_mode
+        self._controller_runner: Optional[ControllerModeRunner] = None
 
         clients = {}
         agents = {
@@ -642,6 +665,11 @@ class DocGenPipeline:
                 dependency_verifier_enabled=self.dependency_verification_enabled,
                 dependency_verification_summary=_dependency_summary_for_log(),
                 calc_declaration_mode=self.text_agent.calc_declaration_mode,
+                execution_mode=self.execution_mode,
+                controller_episodes=(
+                    [r.model_dump(mode="json") for r in self._controller_runner.reports]
+                    if self._controller_runner is not None else None
+                ),
             )
 
         # 1. Initialize Shared Document Graph via Planner
@@ -693,11 +721,14 @@ class DocGenPipeline:
             # dependency mapping reads it). Disabled = no object at all, so
             # every call below is a plain `is not None` check.
             math_runtime: Optional[MathVerificationRuntime] = None
+            self._controller_runner = None
             if self.math_verification_enabled or self.dependency_verification_enabled:
                 math_runtime = self._build_math_runtime(
                     request_id, graph, benchmark_item,
                     event_logger=event_logger, token_usage_records=token_usage_records,
                 )
+                if math_runtime is not None and self.execution_mode == "controller":
+                    self._controller_runner = ControllerModeRunner(math_runtime)
                 math_state["runtime"] = math_runtime
             self.last_run = {
                 "request_id": request_id, "project_dir": project_dir, "graph": graph,
@@ -751,8 +782,7 @@ class DocGenPipeline:
                         # already knows is wrong. Only a section that
                         # actually reached DRAFTED has anything to verify.
                         if math_runtime is not None and graph.nodes[node.id].status == NodeStatus.DRAFTED:
-                            self._guarded_math(math_runtime, f"verify {node.id}",
-                                               lambda n=node.id: math_runtime.verify_and_repair_section(n))
+                            self._after_section_written(math_runtime, node.id, f"verify {node.id}")
                         processed_count += 1
                     elif node.type == NodeType.FIGURE:
                         self.image_agent.process_figure_node(
@@ -813,9 +843,18 @@ class DocGenPipeline:
         # are only possible here; once the document is assembled/compiled
         # any later change would desync the PDF from the verified content.
         if math_runtime is not None:
-            math_state["summary"] = self._guarded_math(
-                math_runtime, "finalize", lambda: math_runtime.finalize(), default=None
-            )
+            if self._controller_runner is not None:
+                # I1: the controller decides checking, repair and
+                # re-verification over the whole draft; the summary is the
+                # same report over the same store
+                self._run_controller_episode(math_runtime, "after drafting")
+                math_state["summary"] = self._guarded_math(
+                    math_runtime, "summary", math_runtime.summary, default=None
+                )
+            else:
+                math_state["summary"] = self._guarded_math(
+                    math_runtime, "finalize", lambda: math_runtime.finalize(), default=None
+                )
             math_state["dependency_summary"] = self._guarded_math(
                 math_runtime, "dependency summary", math_runtime.dependency_summary, default=None
             )
@@ -851,7 +890,9 @@ class DocGenPipeline:
                 # Anything found failing here stays in the unresolved list.
                 math_state["summary"] = self._guarded_math(
                     math_runtime, "finalize after compile repair",
-                    lambda: math_runtime.finalize(repair=False), default=math_state["summary"],
+                    (math_runtime.summary if self._controller_runner is not None
+                     else lambda: math_runtime.finalize(repair=False)),
+                    default=math_state["summary"],
                 )
                 math_state["dependency_summary"] = self._guarded_math(
                     math_runtime, "dependency summary after compile repair", math_runtime.dependency_summary,
@@ -921,6 +962,28 @@ class DocGenPipeline:
                 f"run: {exc}"
             )
             return None
+
+    def _after_section_written(self, runtime: MathVerificationRuntime, node_id: str, label: str) -> None:
+        """A section was (re)drafted. Legacy: verify and repair it now.
+        Controller mode (I1): only mirror it -- the controller episode
+        decides what to check and repair, so nothing is checked twice."""
+        if self._controller_runner is not None:
+            self._guarded_math(
+                runtime, f"mirror {node_id}", lambda: runtime.sync_section(node_id, new_section_version=True)
+            )
+        else:
+            self._guarded_math(runtime, label, lambda: runtime.verify_and_repair_section(node_id))
+
+    def _run_controller_episode(self, runtime: MathVerificationRuntime, label: str) -> None:
+        runner = self._controller_runner
+        if runner is None:
+            return
+        report = self._guarded_math(runtime, f"controller episode ({label})", lambda: runner.run_episode(label))
+        if report is not None:
+            print(
+                f"[Pipeline] Controller episode '{label}': {report.steps} step(s), actions {report.actions}, "
+                f"finish={report.finish_reason}, unresolved={report.unresolved_artifact_ids}"
+            )
 
     @staticmethod
     def _guarded_math(runtime: MathVerificationRuntime, label: str, action, default: Any = None) -> Any:
@@ -1049,9 +1112,8 @@ class DocGenPipeline:
             # repaired, bounded) BEFORE the stale-dependent sweep and the
             # recompile below -- the latest version, not the pre-repair one.
             if math_runtime is not None:
-                self._guarded_math(
-                    math_runtime, f"verify {location.section_id} after compile repair",
-                    lambda sid=location.section_id: math_runtime.verify_and_repair_section(sid),
+                self._after_section_written(
+                    math_runtime, location.section_id, f"verify {location.section_id} after compile repair"
                 )
 
             # Fix C (C2): this compile-repair regeneration just gave
@@ -1073,10 +1135,7 @@ class DocGenPipeline:
                     event_logger=event_logger, usage_sink=token_usage_records,
                 )
                 if math_runtime is not None and graph.nodes[node_id].status == NodeStatus.DRAFTED:
-                    self._guarded_math(
-                        math_runtime, f"verify redrafted {node_id}",
-                        lambda sid=node_id: math_runtime.verify_and_repair_section(sid),
-                    )
+                    self._after_section_written(math_runtime, node_id, f"verify redrafted {node_id}")
 
             def _log(message: str) -> None:
                 print(f"[Pipeline] Compile repair to '{location.section_id}': {message}")
@@ -1087,6 +1146,12 @@ class DocGenPipeline:
                     "every stale dependent; aborting this repair attempt."
                 )
                 break
+
+            if math_runtime is not None and self._controller_runner is not None:
+                # I1: what the legacy path does section by section above
+                # (verify and repair the regenerated content before
+                # re-assembly), the controller decides over the store here
+                self._run_controller_episode(math_runtime, f"after compile repair {attempt}")
 
             try:
                 self.assembler.assemble(
@@ -1163,6 +1228,12 @@ def main():
         help="Turn off the dependency verifier's TRIGGER for this run (Fix C, ablation): no "
              "must_reference/must_precede check and no citation repair. The prompt's dependency "
              "context and the dependency-aware drafting order (C2) stay as they are.",
+    )
+    parser.add_argument(
+        "--execution-mode", choices=("legacy", "controller"), default="legacy",
+        help="Who decides checking, repair and re-verification after the first draft (I1): 'legacy' -- the "
+             "math/dependency runtime's fixed loops; 'controller' -- a LangGraph controller episode (rule-based "
+             "policy) over the same store, checker, constraint set, routing and repair execution.",
     )
     parser.add_argument(
         "--calc-declaration-mode", choices=("extract", "inline"), default="extract",
@@ -1281,6 +1352,7 @@ def main():
         math_time_budget_s=args.math_time_budget_s,
         dependency_verification_enabled=not args.disable_dependency_verifier,
         calc_declaration_mode=args.calc_declaration_mode,
+        execution_mode=args.execution_mode,
     )
 
     if args.dataset:
