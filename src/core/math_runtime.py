@@ -182,7 +182,7 @@ class UnresolvedItem(BaseModel):
     ``shared_value_unknown``, ``shared_value_not_checked``,
     ``repair_not_carried_out``, ``repair_budget_exhausted``,
     ``check_not_executed``, ``latest_version_unverified``,
-    ``math_claims_dropped`` (math family), and
+    ``math_claims_dropped``, ``reuse_source_unverified`` (math family), and
     ``reference_fail``, ``reference_unknown``, ``order_fail``,
     ``order_unknown``, ``dependency_unmapped`` (dependency family)."""
 
@@ -230,7 +230,26 @@ class MathVerificationSummary(BaseModel):
     declaration_conflicts: Dict[str, str] = Field(default_factory=dict)
     #: obligation key -> {symbol: why it was not compared} (B5: declared scopes differ)
     declarations_not_compared: Dict[str, Dict[str, str]] = Field(default_factory=dict)
+    #: must_reuse obligations that took the verified state of the section
+    #: they reuse (user decision 2026-11-27) -- the reused material is
+    #: verified; whether the target really reuses it is NOT checked
+    reuse_inherited: List["ReuseInheritance"] = Field(default_factory=list)
     verified: bool = False
+
+
+class ReuseInheritance(BaseModel):
+    """One ``must_reuse`` obligation whose target inherited its source
+    section's verified state (``MathVerificationRuntime._settle_reused_sources``)."""
+
+    constraint_id: str
+    target_section_id: str
+    source_section_id: str
+    #: PASS claims of the source at its latest version
+    source_claims_pass: int = 0
+    note: str = "inherited from the source; the target's reuse itself is not checked"
+
+
+MathVerificationSummary.model_rebuild()
 
 
 class DependencyVerificationSummary(BaseModel):
@@ -1108,6 +1127,8 @@ class MathVerificationRuntime:
         state_bound_events = [e for e in events if e.kind in _STATE_BOUND_EVENT_KINDS]
         unresolved.extend(sticky_events)
         not_pass_artifacts: Set[str] = set()
+        section_blocks: Dict[str, Set[str]] = {}
+        section_pass: Dict[str, int] = {}
 
         for node_id, report in self._coverage_by_section.items():
             out.uncovered_numeric_literals += report.uncovered_literal_count
@@ -1119,6 +1140,7 @@ class MathVerificationRuntime:
             for block in self._section_blocks(node.id):
                 if block.block_id is None:
                     continue
+                section_blocks.setdefault(node.id, set()).add(block.block_id)
                 dropped = block.metadata.get("math_claims_dropped") if isinstance(block.metadata, dict) else None
                 if dropped:
                     out.blocks_with_dropped_claims += 1
@@ -1150,6 +1172,7 @@ class MathVerificationRuntime:
                         )
                     elif item.outcome == CheckOutcome.PASS:
                         out.claims_pass += 1
+                        section_pass[node.id] = section_pass.get(node.id, 0) + 1
                     elif item.outcome == CheckOutcome.FAIL:
                         out.claims_fail += 1
                         not_pass_artifacts.add(block.block_id)
@@ -1166,8 +1189,20 @@ class MathVerificationRuntime:
         declared, without = self._declared_shared_value_obligations()
         out.shared_value_obligations_without_declarations = len(without)
         out.declarations_not_compared = {k: dict(v) for k, v in self.resolver.not_compared.items()}
+        # User decision 2026-11-27: a must_reuse obligation nobody declared a
+        # value for takes the verification state of the material it reuses
+        # (see _settle_reused_sources). One with a declaration conflict or a
+        # not-compared declaration keeps its own reason below.
+        inherit: List[CrossSectionObligation] = []
         for obligation in without:
             key = f"{obligation.dependency_id}::{obligation.target_section_id}"
+            if (
+                obligation.relation == DependencyRelation.MUST_REUSE
+                and key not in self.resolver.not_compared
+                and key not in self.resolver.conflicts
+            ):
+                inherit.append(obligation)
+                continue
             left_out = self.resolver.not_compared.get(key)
             reason = (
                 "; ".join(f"{symbol}: {why}" for symbol, why in sorted(left_out.items())) if left_out
@@ -1214,10 +1249,87 @@ class MathVerificationRuntime:
 
         # A state-bound repair event is kept only if its block is still not PASS.
         unresolved.extend(e for e in state_bound_events if e.artifact_id in not_pass_artifacts)
+        self._settle_reused_sources(out, inherit, unresolved, section_blocks, section_pass)
         out.unresolved = unresolved
         decided = out.claims_pass + out.claims_fail + out.shared_value_pass + out.shared_value_fail
         out.verified = not unresolved and decided > 0
         return out
+
+    def _settle_reused_sources(
+        self,
+        out: MathVerificationSummary,
+        obligations: List[CrossSectionObligation],
+        unresolved: List[UnresolvedItem],
+        section_blocks: Dict[str, Set[str]],
+        section_pass: Dict[str, int],
+    ) -> None:
+        """User decision 2026-11-27: the reusing side of a ``must_reuse``
+        obligation carries the verification state of the section it reuses.
+
+        A source section is verified when, at its latest version, at least
+        one of its declared calculations PASSed and nothing unresolved is
+        about it or its blocks (a FAIL/UNKNOWN claim, dropped declarations,
+        a failed repair, a check not executed, ...) -- and, if it reuses
+        another section itself, that reuse is verified too (a cycle is not).
+        Then the obligation is listed in ``reuse_inherited`` and is not
+        unresolved; otherwise it is unresolved as ``reuse_source_unverified``
+        with the source's reasons. Computed from the live state at summary
+        time, so a source repaired later is reflected on the next summary.
+
+        What this does NOT establish: that the target actually reuses the
+        material. No verifier reads the target for that; it is the human
+        evaluation's question. ``reuse_inherited`` says "the reused material
+        is verified", never "the reuse was checked"."""
+        targeting: Dict[str, List[CrossSectionObligation]] = {}
+        for obligation in obligations:
+            targeting.setdefault(obligation.matched_target_section_id or "", []).append(obligation)
+        memo: Dict[str, List[str]] = {}
+        base = list(unresolved)  # not the reuse items appended below: those are handled via `targeting`
+
+        def reasons_against(section_id: str, visiting: Tuple[str, ...]) -> List[str]:
+            if section_id in memo:
+                return memo[section_id]
+            if section_id in visiting:
+                return [f"its reuse chain is circular ({' -> '.join(visiting + (section_id,))})"]
+            reasons: List[str] = []
+            if not section_pass.get(section_id):
+                reasons.append(f"no declared calculation in {section_id!r} was checked and passed")
+            scope = {section_id} | section_blocks.get(section_id, set())
+            kinds = sorted({item.kind for item in base if item.artifact_id in scope})
+            if kinds:
+                reasons.append(f"{section_id!r} has unresolved items ({', '.join(kinds)})")
+            for upstream in targeting.get(section_id, []):
+                source = upstream.matched_source_section_id or ""
+                upstream_reasons = reasons_against(source, visiting + (section_id,))
+                if upstream_reasons:
+                    reasons.append(
+                        f"{section_id!r} reuses {source!r}, which is not verified ({'; '.join(upstream_reasons)})"
+                    )
+            memo[section_id] = reasons
+            return reasons
+
+        for obligation in obligations:
+            source = obligation.matched_source_section_id or ""
+            target = obligation.matched_target_section_id or obligation.target_section_id
+            key = f"{obligation.dependency_id}::{obligation.target_section_id}"
+            reasons = reasons_against(source, ())
+            if reasons:
+                unresolved.append(
+                    UnresolvedItem(
+                        kind="reuse_source_unverified", artifact_id=target, constraint_id=key,
+                        detail=(
+                            f"must_reuse of {source!r} takes the source's verification state, and the source is "
+                            "not verified: " + "; ".join(reasons)
+                        ),
+                    )
+                )
+            else:
+                out.reuse_inherited.append(
+                    ReuseInheritance(
+                        constraint_id=key, target_section_id=target, source_section_id=source,
+                        source_claims_pass=section_pass.get(source, 0),
+                    )
+                )
 
     def dependency_summary(self) -> DependencyVerificationSummary:
         """Fix C / C4-C5. Built only from LIVE verdicts about the LATEST

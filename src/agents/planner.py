@@ -473,8 +473,9 @@ You are the Lead Document Architect. Your goal is to design both a hierarchical 
        (or `table`/`notation_table` if it is not a direct two-way contrast);
        a "terminology table" or "classification table" -> `table`; a "risk
        callout" or generic "callout" -> `warning`; "aligned equations" or a
-       "derivation" -> `equation` (write a complete `align`/`aligned`
-       environment as the block's content); a "figure placeholder" -> `figure`.
+       "derivation" -> `equation` (write the lines as one `aligned`
+       environment body, not `align`; the composer wraps it in a single
+       numbered equation); a "figure placeholder" -> `figure`.
 
 ### Available Tools:
 {tool_schemas}

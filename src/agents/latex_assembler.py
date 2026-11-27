@@ -163,6 +163,19 @@ ALLOWED_ENVIRONMENTS = {
     }
     | MATRIX_ENVIRONMENTS,
 }
+# The EQUATION environments that open math mode themselves. The rest of
+# ALLOWED_ENVIRONMENTS[EQUATION] (aligned, split, cases, matrices) are inner
+# environments that need an enclosing math environment -- see _render_equation.
+DISPLAY_MATH_ENVIRONMENTS = {
+    "equation",
+    "equation*",
+    "align",
+    "align*",
+    "gather",
+    "gather*",
+    "multline",
+    "multline*",
+}
 ENVIRONMENT_TOKEN = re.compile(r"\\(?P<action>begin|end)\s*\{(?P<name>[A-Za-z*]+)\}")
 
 
@@ -1997,9 +2010,20 @@ class LatexAssembler:
         time. An already-``\\[...\\]``-wrapped body is left unlabeled by
         design: it's amsmath's *unnumbered* display math, so a label on it
         wouldn't refer to anything meaningful.
+
+        Only a body that *opens* with a display environment
+        (``DISPLAY_MATH_ENVIRONMENTS``) is left as its own environment. An
+        inner environment -- ``aligned``, ``split``, ``cases``, a matrix --
+        is legal only inside math mode, so a body that is (or starts with)
+        one is wrapped in ``equation`` like a bare formula. Before this, any
+        ``\\begin{...}`` anywhere counted as "complete", and an equation block
+        holding ``\\begin{aligned}...\\end{aligned}`` (what the planner asks
+        for in a derivation) was emitted outside math mode and broke the
+        compile ("\\begin{aligned} allowed only in math mode").
         """
         equation = block.content.strip()
-        if ENVIRONMENT_TOKEN.search(equation):
+        opening = re.match(r"\\begin\s*\{(?P<name>[A-Za-z*]+)\}", equation)
+        if opening is not None and opening.group("name") in DISPLAY_MATH_ENVIRONMENTS:
             label = self._safe_label(
                 default_block_label(LayoutBlockKind.EQUATION, layout.id),
                 f"equation block '{layout.id}'",

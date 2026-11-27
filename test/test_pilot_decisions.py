@@ -26,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from test.test_dependency_runtime import _UNCITED, _SRC, _draft, _harness, _obligation, _report  # noqa: E402
+from test.test_dependency_runtime import _CITED, _UNCITED, _SRC, _draft, _harness, _obligation, _report  # noqa: E402
 from test.test_math_mvp_scenarios import (  # noqa: E402
     _SUM_TEXT,
     _Harness,
@@ -38,11 +38,13 @@ from test.test_math_mvp_scenarios import (  # noqa: E402
 from src.common.schemas import DeclaredCalculation  # noqa: E402
 from src.core.math_declarations import (  # noqa: E402
     drop_declarations,
+    operations_reproducing,
     patch_claim,
     render_declared_calculations,
     verify_declared_anchors,
 )
 from src.core.schemas import CheckOutcome  # noqa: E402
+from src.dataset.schemas import DependencyRelation  # noqa: E402
 
 
 def _claims(*raw: dict):
@@ -342,6 +344,193 @@ class RepairSucceededMeansSolvedTest(unittest.TestCase):
                 (dependency.repairs_attempted, dependency.repairs_applied, dependency.repairs_succeeded), (2, 2, 0)
             )
             self.assertEqual(dependency.reference_fail, 1)
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-27 decision (b): no result change when another operation gives the shown result
+# ---------------------------------------------------------------------------
+
+_GM = {"claim_id": "gm", "operation": "ratio", "operands": [400000, 1100000], "result": 36.36, "decimals": 2}
+_GM_TEXT = (
+    "Gross Margin Percentage: $\\frac{[[calc:gm#0]]}{[[calc:gm#1]]} \\times 100 = [[calc:gm]]$ percent."
+)
+
+
+class ResultChangeGuardTest(unittest.TestCase):
+    def test_pilot_r2_result_change_is_refused_and_names_the_reproducing_operation(self) -> None:
+        """r2 finance: ratio([400000, 1100000]) = 36.36 FAILed and the model
+        'repaired' it by changing the result to 0.36 ("0.36 percent"), which
+        PASSed. percentage gives exactly 36.36, so that change is refused."""
+        rendered = render_declared_calculations(_GM_TEXT, _claims(_GM))
+        self.assertTrue(rendered.rendered, rendered.errors)
+        patched = patch_claim(rendered.content, rendered.claims, DeclaredCalculation.model_validate(dict(_GM, result=0.36)))
+        self.assertFalse(patched.patched)
+        self.assertEqual(patched.content, rendered.content)
+        self.assertTrue(any("do not change the result" in e and "percentage(" in e and "36.36" in e for e in patched.errors))
+
+    def test_changing_the_operation_instead_is_accepted(self) -> None:
+        rendered = render_declared_calculations(_GM_TEXT, _claims(_GM))
+        patched = patch_claim(
+            rendered.content, rendered.claims, DeclaredCalculation.model_validate(dict(_GM, operation="percentage"))
+        )
+        self.assertTrue(patched.patched, patched.errors)
+        self.assertEqual(patched.content, rendered.content)
+
+    def test_a_result_that_no_operation_reproduces_may_still_be_corrected(self) -> None:
+        rendered = render_declared_calculations(_SUM_TEXT, _claims(_sum_claim(36)))
+        self.assertEqual(operations_reproducing(rendered.claims[0]), [])
+        patched = patch_claim(rendered.content, rendered.claims, DeclaredCalculation.model_validate(_sum_claim(35)))
+        self.assertTrue(patched.patched, patched.errors)
+        self.assertIn("add up to 35 in total", patched.content)
+
+    def test_reproducing_readings_include_the_swapped_order_and_skip_division_by_zero(self) -> None:
+        swapped = DeclaredCalculation(claim_id="p", operation="percentage", operands=[500000, 200000], result=40)
+        self.assertEqual(operations_reproducing(swapped), [("percentage", [200000.0, 500000.0])])
+        zero = DeclaredCalculation(claim_id="z", operation="ratio", operands=[0, 5], result=7)
+        self.assertEqual(operations_reproducing(zero), [])  # 5/0 is skipped, nothing gives 7
+
+    def test_through_the_runtime_the_refusal_reaches_the_model_and_the_operation_fix_lands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _Harness(
+                tmp,
+                [
+                    _response(_block("b1", _GM_TEXT, math_claims=[_GM])),
+                    _claim_reply(dict(_GM, result=0.36)),
+                    _claim_reply(dict(_GM, operation="percentage")),
+                ],
+                {"sec": ["b1"]},
+            )
+            before = h.draft("sec").blocks[0]
+            h.runtime.verify_and_repair_section("sec")
+            summary = h.runtime.finalize()
+            after = _blocks(tmp, "sec")["b1"]
+            self.assertEqual(after["content"], before.content)
+            self.assertIn("36.36$ percent", after["content"])
+            self.assertEqual(after["math_claims"][0]["operation"], "percentage")
+            self.assertEqual(h.llm.calls, 3)
+            self.assertIn("do not change the result", h.llm.prompts[2])
+            self.assertEqual((summary.claims_pass, summary.claims_fail), (1, 0))
+            self.assertEqual(summary.repairs_succeeded, 1)
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-27 decision: a must_reuse target takes its source's verified state
+# ---------------------------------------------------------------------------
+
+_REUSE = DependencyRelation.MUST_REUSE
+
+
+def _reuse_run(tmp: str, source_responses, obligations):
+    # the target is drafted first, so a source repair can only use the replies scripted for it
+    h = _harness(
+        tmp, [_response(_block("t1", _CITED))] + list(source_responses), {"src": ["s1"], "tgt": ["t1"]},
+        _report(*obligations),
+    )
+    _draft(h, "tgt", "src")
+    h.runtime.finalize()
+    return h.runtime.summary()
+
+
+class ReuseInheritsSourceStateTest(unittest.TestCase):
+    def test_a_verified_source_makes_the_reuse_verified_and_says_it_is_inherited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = _reuse_run(
+                tmp, [_response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(35)]))],
+                [_obligation("reuse_def", relation=_REUSE)],
+            )
+            self.assertEqual(summary.unresolved, [])
+            self.assertTrue(summary.verified)
+            [inherited] = summary.reuse_inherited
+            self.assertEqual(
+                (inherited.constraint_id, inherited.source_section_id, inherited.target_section_id,
+                 inherited.source_claims_pass),
+                ("reuse_def::tgt", "src", "tgt", 1),
+            )
+            self.assertIn("not checked", inherited.note)  # the target's reuse itself is not claimed
+
+    def test_a_failed_source_makes_the_reuse_unresolved_with_the_sources_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # the source's sum is wrong (36) and the repair cannot be carried out
+            summary = _reuse_run(
+                tmp, [_response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(36)]))],
+                [_obligation("reuse_def", relation=_REUSE)],
+            )
+            [item] = [u for u in summary.unresolved if u.kind == "reuse_source_unverified"]
+            self.assertEqual((item.artifact_id, item.constraint_id), ("tgt", "reuse_def::tgt"))
+            self.assertIn("math_fail", item.detail)
+            self.assertEqual(summary.reuse_inherited, [])
+            self.assertFalse(summary.verified)
+
+    def test_a_source_with_no_checked_calculation_is_not_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = _reuse_run(tmp, [_response(_block("s1", _SRC))], [_obligation("reuse_def", relation=_REUSE)])
+            [item] = [u for u in summary.unresolved if u.kind == "reuse_source_unverified"]
+            self.assertIn("no declared calculation in 'src' was checked and passed", item.detail)
+
+    def test_a_source_repaired_to_pass_is_inherited_from_its_latest_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = _reuse_run(
+                tmp,
+                [_response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(36)])), _claim_reply(_sum_claim(35))],
+                [_obligation("reuse_def", relation=_REUSE)],
+            )
+            self.assertEqual(len(summary.reuse_inherited), 1)
+            self.assertNotIn("reuse_source_unverified", {u.kind for u in summary.unresolved})
+
+    def test_consistency_obligations_are_not_inherited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = _reuse_run(
+                tmp, [_response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(35)]))],
+                [_obligation("consistent", relation=DependencyRelation.MUST_BE_CONSISTENT_WITH)],
+            )
+            self.assertEqual([u.kind for u in summary.unresolved], ["shared_value_not_checked"])
+            self.assertEqual(summary.reuse_inherited, [])
+
+    def test_an_unverified_source_upstream_propagates_along_a_reuse_chain(self) -> None:
+        # top (no calculation) -> src (PASS) -> tgt: src's own reuse of top is
+        # not verified, so src is not verified either, and neither is tgt's reuse
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _harness(
+                tmp,
+                [
+                    _response(_block("p1", _SRC)),
+                    _response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(35)])),
+                    _response(_block("t1", _CITED)),
+                ],
+                {"top": ["p1"], "src": ["s1"], "tgt": ["t1"]},
+                _report(
+                    _obligation("reuse_top", relation=_REUSE, source="top", target="src"),
+                    _obligation("reuse_src", relation=_REUSE, source="src", target="tgt"),
+                ),
+            )
+            _draft(h, "top", "src", "tgt")
+            h.runtime.finalize()
+            summary = h.runtime.summary()
+            by_target = {u.artifact_id: u for u in summary.unresolved if u.kind == "reuse_source_unverified"}
+            self.assertEqual(set(by_target), {"src", "tgt"})
+            self.assertIn("'src' reuses 'top', which is not verified", by_target["tgt"].detail)
+            self.assertEqual(summary.reuse_inherited, [])
+
+    def test_a_reuse_cycle_is_not_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _harness(
+                tmp,
+                [
+                    _response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(35)])),
+                    _response(_block("t1", _SUM_TEXT, math_claims=[_sum_claim(35)])),
+                ],
+                {"src": ["s1"], "tgt": ["t1"]},
+                _report(
+                    _obligation("a", relation=_REUSE, source="src", target="tgt"),
+                    _obligation("b", relation=_REUSE, source="tgt", target="src"),
+                ),
+            )
+            _draft(h, "src", "tgt")
+            h.runtime.finalize()
+            summary = h.runtime.summary()
+            self.assertEqual(summary.reuse_inherited, [])
+            self.assertTrue(all("circular" in u.detail for u in summary.unresolved if u.kind == "reuse_source_unverified"))
+            self.assertFalse(summary.verified)
 
 
 if __name__ == "__main__":

@@ -403,6 +403,41 @@ def verify_declared_anchors(content: str, claims: List[DeclaredCalculation]) -> 
     return problems
 
 
+def operations_reproducing(claim: DeclaredCalculation) -> List[tuple]:
+    """Every ``(operation, operands)`` -- the declared operands, or for a
+    two-operand operation also the two swapped -- under which a supported
+    operation gives exactly the number the text shows for ``claim``'s result
+    (compared as rendered text at the claim's ``decimals``; to within
+    ``NUMERIC_MATCH_TOLERANCE`` when no ``decimals`` is declared). The
+    claim's own reading is included when it already holds. An operation
+    that raises (division by zero, overflow) or gives a non-finite number
+    is simply not a reading."""
+    shown = observed_value(claim)
+    shown_text = _rendered_text(claim, None)
+    orders = [list(claim.operands)]
+    if len(claim.operands) == 2 and claim.operands[0] != claim.operands[1]:
+        orders.append([claim.operands[1], claim.operands[0]])
+    readings: List[tuple] = []
+    for name in sorted(RECOMPUTE_OPERATIONS):
+        arity = RECOMPUTE_OPERATION_ARITY[name]
+        for operands in orders if arity == 2 else orders[:1]:
+            if (arity is not None and len(operands) != arity) or not operands:
+                continue
+            try:
+                value = float(RECOMPUTE_OPERATIONS[name](list(operands)))
+            except (ArithmeticError, ValueError, TypeError):
+                continue
+            if not math.isfinite(value) or abs(value) >= _MAX_MAGNITUDE:
+                continue
+            if claim.decimals is not None:
+                same = format_rendered_number(round(value, claim.decimals), claim.decimals) == shown_text
+            else:
+                same = abs(value - shown) <= NUMERIC_MATCH_TOLERANCE * max(1.0, abs(shown))
+            if same:
+                readings.append((name, list(operands)))
+    return readings
+
+
 class PatchedBlock(BaseModel):
     """Result of ``patch_claim``: the new content/claims, or the reasons
     the patch was refused (``content``/``claims`` are then the inputs)."""
@@ -430,8 +465,10 @@ def patch_claim(
     number of operands than the text places; the block is not consistent
     with its declarations to begin with; a rewritten position is shared
     with another claim and its number would change (that would silently
-    change the other claim's displayed number); or the result no longer
-    lands as a standalone number."""
+    change the other claim's displayed number); the result would change
+    although another supported operation on the same operands already gives
+    the shown result (``operations_reproducing``; user decision 2026-11-27,
+    option (b)); or the result no longer lands as a standalone number."""
     refused = lambda reasons: PatchedBlock(  # noqa: E731
         content=content, claims=[c.model_copy(deep=True) for c in claims], errors=reasons
     )
@@ -445,6 +482,20 @@ def patch_claim(
             f"keep exactly {len(old.operands)} operand(s): the text places {len(old.operands)} operand position(s) "
             "for this claim and only the numbers at them are rewritten"
         )
+    if not problems and _rendered_text(new_claim, None) != _rendered_text(old, None):
+        # User decision 2026-11-27, option (b). A shown result that another
+        # supported operation on the same operands reproduces is evidence
+        # that the operation, not the number, was mis-declared: changing the
+        # number would make the arithmetic pass and the text wrong (pilot r2
+        # finance: ratio(...)=36.36 "repaired" to 0.36, read as "0.36 percent").
+        readings = operations_reproducing(old)
+        if readings:
+            shown = _rendered_text(old, None)
+            options = "; ".join(f"{op}({[format_rendered_number(v) for v in ops]})" for op, ops in readings)
+            problems.append(
+                f"do not change the result: the text shows {shown}, and {options} gives exactly {shown}. "
+                f"Keep result {shown} and declare that operation (and operand order) instead"
+            )
     before = verify_declared_anchors(content, claims)
     if before:
         problems.append("the block is not consistent with its declarations: " + "; ".join(before))

@@ -455,7 +455,7 @@ Generate content for exactly the requested layout blocks.
 | table, notation_table | Markdown pipe table, `tabular`/`tabularx` fragment, or complete table returned by a data tool. |
 | theorem | Statement only; no theorem environment or label. |
 | proof_sketch | Proof steps only; no proof environment. |
-| equation | Math body or a supported amsmath environment only. |
+| equation | Math body only. For several aligned lines (a derivation), write one `\begin{aligned}...\end{aligned}` body; the composer wraps it in a single numbered equation. Do not use `align`. |
 | figure_reference | One sentence referencing an existing supplied asset and figure label; no image or figure environment. |
 
 For Markdown pipe tables:

@@ -361,7 +361,10 @@ class CitationIsNotReuseTest(unittest.TestCase):
             self.assertEqual(dependency.shared_value_obligations_in_math_summary, 1)
             self.assertTrue(dependency.verified)  # its scope: references/order only
             self.assertIn("must_reuse/must_be_consistent_with", dependency.scope)
-            self.assertIn("shared_value_not_checked", {u.kind for u in math.unresolved})
+            # 2026-11-27: the reuse takes the source's state; the source has no
+            # checked calculation, so the reuse is unresolved, not inherited
+            self.assertIn("reuse_source_unverified", {u.kind for u in math.unresolved})
+            self.assertEqual(math.reuse_inherited, [])
             self.assertFalse(math.verified)
 
     def test_with_the_math_family_off_the_reuse_obligation_is_listed_in_the_dependency_summary(self) -> None:
