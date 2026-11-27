@@ -342,5 +342,46 @@ class OrchestrationTest(unittest.TestCase):
             self.assertEqual(pilot.classify_declaration_error(message), expected, message)
 
 
+class MarkdownMeasurementTest(unittest.TestCase):
+    """I2: the pilot records Fix A too -- detection and conversion while
+    generating, the composer's residual check, rejections for an ambiguous
+    span, and (independently of the detector) raw markers left in the .tex."""
+
+    def test_every_fix_a_stage_is_counted_from_the_runs_own_records(self) -> None:
+        import json as _json
+        from run_math_pilot import analyze_markdown
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sections = Path(tmp)
+
+            def record(n, phase, safe, ambiguous, converted):
+                (sections / f"s.markdown_emphasis_conversion_{n}.json").write_text(_json.dumps({
+                    "phase": phase, "safe_match_count": safe, "ambiguous_match_count": ambiguous,
+                    "converted_content": converted, "transform_latency_s": 0.5,
+                }))
+
+            record(1, "generation", 2, 0, "converted text")
+            record(2, "generation", 0, 1, None)          # ambiguous: left for repair
+            record(3, "generation", 0, 0, None)          # nothing found
+            record(4, "assembler_residual_check", 0, 0, None)
+            record(5, "assembler_figure_caption_check", 1, 0, None)
+            (sections / "s.failed_attempt_1.json").write_text(_json.dumps({
+                "error_message": "2 block(s) failed validation: [b1:markdown_emphasis] ...; [b2:table_shape] ..."}))
+            (sections / "s.tex").write_text("plain line\nleft **bold** here\n$x^{**}$\n")
+            (sections / "s.draft.tex").write_text("**not final**\n")
+
+            m = analyze_markdown(sections)
+        self.assertEqual(
+            {k: m[k] for k in ("generation_passes", "generation_blocks_with_matches", "generation_safe_matches",
+                               "generation_ambiguous_matches", "generation_blocks_converted", "generation_rejections",
+                               "assembler_passes", "assembler_residual_matches", "final_tex_files", "final_tex_raw_markers")},
+            {"generation_passes": 3, "generation_blocks_with_matches": 2, "generation_safe_matches": 2,
+             "generation_ambiguous_matches": 1, "generation_blocks_converted": 1, "generation_rejections": 1,
+             "assembler_passes": 2, "assembler_residual_matches": 1, "final_tex_files": 1, "final_tex_raw_markers": 3},
+        )
+        self.assertEqual(m["final_tex_marker_lines"], ["s.tex:2: left **bold** here", "s.tex:3: $x^{**}$"])
+        self.assertAlmostEqual(m["transform_latency_s"], 2.5)
+
+
 if __name__ == "__main__":
     unittest.main()

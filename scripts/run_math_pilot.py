@@ -143,6 +143,61 @@ def uncovered_literal_lines(block) -> List[str]:
     return out
 
 
+#: a raw Markdown emphasis marker, counted in the final .tex independently of
+#: the Fix A detector (whose own residual check runs on the same rules)
+_RAW_EMPHASIS_MARKER = re.compile(r"\*\*|__")
+
+
+def analyze_markdown(sections_dir: Path) -> Dict[str, Any]:
+    """Fix A (Markdown emphasis) in one run -- I2: the pilot records all
+    three error families. From the run's own provenance: every check/convert
+    pass TextAgent made while generating (``phase="generation"``), the
+    composer's pre-assembly residual check (``assembler_*`` phases), and the
+    attempts rejected for an ambiguous span (code ``markdown_emphasis`` in a
+    ``failed_attempt`` record). Then, independently of the detector, every
+    raw ``**``/``__`` left in the final section ``.tex`` files, with a few
+    lines of context for a person to classify -- some are legitimate math
+    (``x^{**}``), so this is an upper bound on leaks, not a count of them."""
+    out: Dict[str, Any] = {
+        "generation_passes": 0, "generation_blocks_with_matches": 0, "generation_safe_matches": 0,
+        "generation_ambiguous_matches": 0, "generation_blocks_converted": 0, "generation_rejections": 0,
+        "assembler_passes": 0, "assembler_residual_matches": 0,
+        "final_tex_files": 0, "final_tex_raw_markers": 0, "final_tex_marker_lines": [],
+        "transform_latency_s": 0.0,
+    }
+    if not sections_dir.is_dir():
+        return out
+    for path in sorted(sections_dir.glob("*.markdown_emphasis_conversion_*.json")):
+        record = _read_json(path)
+        if record is None:
+            continue
+        found = int(record.get("safe_match_count") or 0) + int(record.get("ambiguous_match_count") or 0)
+        out["transform_latency_s"] += float(record.get("transform_latency_s") or 0.0)
+        if record.get("phase") == "generation":
+            out["generation_passes"] += 1
+            out["generation_blocks_with_matches"] += 1 if found else 0
+            out["generation_safe_matches"] += int(record.get("safe_match_count") or 0)
+            out["generation_ambiguous_matches"] += int(record.get("ambiguous_match_count") or 0)
+            out["generation_blocks_converted"] += 1 if record.get("converted_content") is not None else 0
+        elif str(record.get("phase", "")).startswith("assembler_"):
+            out["assembler_passes"] += 1
+            out["assembler_residual_matches"] += found
+    for path in sorted(sections_dir.glob("*.failed_attempt_*.json")):
+        record = _read_json(path) or {}
+        out["generation_rejections"] += len(re.findall(r":markdown_emphasis\]", str(record.get("error_message", ""))))
+    for path in sorted(sections_dir.glob("*.tex")):
+        if path.name.endswith(".draft.tex") or ".pre_repair_" in path.name:
+            continue
+        out["final_tex_files"] += 1
+        for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            markers = len(_RAW_EMPHASIS_MARKER.findall(line))
+            if markers:
+                out["final_tex_raw_markers"] += markers
+                if len(out["final_tex_marker_lines"]) < 5:
+                    out["final_tex_marker_lines"].append(f"{path.name}:{number}: {line.strip()[:160]}")
+    return out
+
+
 def analyze_run(project_dir: Path) -> Dict[str, Any]:
     """Everything measurable from one finished run's directory, without
     re-running anything."""
@@ -263,6 +318,7 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
         "llm_calls": token_usage.get("call_count"),
         "total_tokens": token_usage.get("total_tokens"),
         "declaration": declaration,
+        "markdown": analyze_markdown(sections_dir),
         "numbers": {
             # numbers the verifier can tie to a role (both ends confirmed); a number
             # followed by an operator ("12 + 15") is deliberately not one of them
@@ -740,6 +796,17 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 )
             } if verification else None,
             "verified_runs": sum(1 for v in verification if v.get("verified")),
+            # Fix A (I2): same in both arms -- it is part of generation, not a trigger
+            "markdown": {
+                key: sum((r.get("markdown") or {}).get(key, 0) for r in runs) for key in (
+                    "generation_passes", "generation_blocks_with_matches", "generation_safe_matches",
+                    "generation_ambiguous_matches", "generation_blocks_converted", "generation_rejections",
+                    "assembler_passes", "assembler_residual_matches", "final_tex_files", "final_tex_raw_markers",
+                )
+            },
+            "markdown_final_tex_marker_lines": [
+                f"{r['request_id']}: {line}" for r in runs for line in (r.get("markdown") or {}).get("final_tex_marker_lines", [])
+            ][:10],
             "dependency": {
                 key: sum((r.get("dependency_verification") or {}).get(key, 0) for r in runs) for key in (
                     "obligations_total", "unmapped_obligations", "reference_obligations", "reference_pass",
