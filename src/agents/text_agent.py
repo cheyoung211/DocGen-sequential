@@ -321,7 +321,9 @@ REMEDIATION_HINTS: Dict[str, str] = {
     ),
     "table_columns": (
         "Rewrite the table as a LaTeX tabularx fragment (see <LaTeX tables>), not a "
-        "Markdown pipe table: one column letter per column, and every row with "
+        "Markdown pipe table. Count the columns your header row really has and write "
+        "the column specification for that count ('@{}l' plus one 'X' per further "
+        "column plus '@{}', e.g. 4 columns -> '@{}lXXX@{}'); every row then has "
         "(columns - 1) '&' separators ending in '\\\\'. Use '\\mid' for a "
         "conditional-probability or set-builder bar."
     ),
@@ -504,7 +506,7 @@ Generate content for exactly the requested layout blocks.
   figure label; no image or figure environment.
 
 <LaTeX tables>
-- Write a table like this (booktabs rules, first column `l`, the rest `X`):
+- Write a table like this 3-column example (booktabs rules):
   \begin{tabularx}{\linewidth}{@{}lXX@{}}
   \toprule
   \textbf{Term} & \textbf{Meaning} & \textbf{Example} \\
@@ -513,9 +515,11 @@ Generate content for exactly the requested layout blocks.
   $L$ & the limit & $L = 0$ \\
   \bottomrule
   \end{tabularx}
-- The column specification has exactly one letter per column, and EVERY row
-  has exactly that many cells: (number of columns - 1) `&` separators, then
-  `\\` at the end of the row.
+- Build the column specification from YOUR table, never copy the example's:
+  `@{}l` for the first column, one `X` for EACH further column, then `@{}`.
+  2 columns: `@{}lX@{}`; 3 columns: `@{}lXX@{}`; 4 columns: `@{}lXXX@{}`;
+  5 columns: `@{}lXXXX@{}`. EVERY row (the header row too) has exactly that
+  many cells: (number of columns - 1) `&` separators, then `\\` at the end.
 - Escape LaTeX special characters in cell text: `\%`, `\&`, `\_`, `\#`. A
   bare `%` comments out the rest of the row, and a bare `&` adds a column.
 - No vertical rules (`|`) in the column specification, and no `\hline`; use

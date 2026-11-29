@@ -1309,7 +1309,9 @@ def validate_latex_table_columns(content: str, block_id: Optional[str]) -> None:
                     f"Block '{block_id}': the LaTeX table declares {columns} column(s) "
                     f"(column spec {spec!r}) but row {row_number} has {cells} cell(s): "
                     f"{row.strip()[:160]!r}. Every row needs exactly {columns - 1} '&' "
-                    "separator(s) and must end with '\\\\'; escape a literal ampersand as '\\&'."
+                    "separator(s) and must end with '\\\\'; escape a literal ampersand as '\\&'. "
+                    f"If the table really has {cells} columns, change the column specification "
+                    f"to declare {cells} (e.g. '@{{}}l{'X' * (cells - 1)}@{{}}') instead."
                 )
 
 
