@@ -165,11 +165,13 @@ class DropDeclarationsTest(unittest.TestCase):
             self.assertIn("could not be dropped either", h.graph.nodes["sec"].last_error)
 
     def test_dropping_does_not_excuse_the_blocks_other_errors(self) -> None:
-        bad = _response(_block("b1", _UNPLACED + "\n\\begin{itemize}\\item x\\end{itemize}", math_claims=[_sum_claim(35)]))
+        # a table is still forbidden in a paragraph block (an itemize list is
+        # allowed there since 2026-11-29, so it no longer serves as "another error")
+        bad = _response(_block("b1", _UNPLACED + "\n\\begin{tabular}{l}x\\end{tabular}", math_claims=[_sum_claim(35)]))
         with tempfile.TemporaryDirectory() as tmp:
             h = _Harness(tmp, [bad, bad, bad], {"sec": ["b1"]})
             self.assertIsNone(h.text_agent.process_node("sec", h.graph, "req", output_dir=tmp))
-            self.assertIn("itemize", h.graph.nodes["sec"].last_error)
+            self.assertIn("tabular", h.graph.nodes["sec"].last_error)
 
     def test_a_repair_regeneration_never_drops(self) -> None:
         """A dependency (citation) repair regenerates a block; if the new

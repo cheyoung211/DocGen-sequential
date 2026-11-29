@@ -143,9 +143,25 @@ MATRIX_ENVIRONMENTS = {
     "Vmatrix",
     "smallmatrix",
 }
+# Lists in prose blocks (2026-11-29). A paragraph or case_study that needs a
+# list (parameters, assumptions, solution steps) used to have no LaTeX way to
+# write one: forbidden_environment rejected itemize/enumerate in every type
+# except LIST, so the model wrote Markdown "- item" lines. LaTeX doesn't
+# interpret those, so they printed as one run-on paragraph with literal
+# hyphens (53/107 documents in the v1 full run). The writer is now told to
+# use LaTeX only (TextAgent SYSTEM_PROMPT, <Output format: LaTeX only>), so
+# every prose type has to accept the list environments it is told to use.
+LIST_ENVIRONMENTS = {"itemize", "enumerate"}
 ALLOWED_ENVIRONMENTS = {
+    SemanticBlockType.PARAGRAPH: set(LIST_ENVIRONMENTS),
+    SemanticBlockType.KEY_TAKEAWAY: set(LIST_ENVIRONMENTS),
+    SemanticBlockType.WARNING: set(LIST_ENVIRONMENTS),
+    SemanticBlockType.CASE_STUDY: set(LIST_ENVIRONMENTS),
+    SemanticBlockType.DEFINITION: set(LIST_ENVIRONMENTS),
+    SemanticBlockType.THEOREM: set(LIST_ENVIRONMENTS),
+    SemanticBlockType.PROOF_SKETCH: set(LIST_ENVIRONMENTS),
     SemanticBlockType.LIST: {"itemize", "enumerate", "description"},
-    SemanticBlockType.COMPARISON: {"tabular", "tabularx", "array"},
+    SemanticBlockType.COMPARISON: {"tabular", "tabularx", "array"} | LIST_ENVIRONMENTS,
     SemanticBlockType.TABLE: {"table", "tabular", "tabularx", "longtable", "array", "center"},
     SemanticBlockType.NOTATION_TABLE: {"table", "tabular", "tabularx", "longtable", "array", "center"},
     SemanticBlockType.EQUATION: {
@@ -1164,6 +1180,139 @@ def validate_markdown_table_columns(content: str, block_id: Optional[str]) -> No
             r"example conditional-probability or set-builder notation written as 'P(A|B)' "
             r"instead of 'P(A \mid B)'. Escape an unavoidable literal pipe as '\|', or avoid it."
         )
+_LATEX_TABLE_OPEN = re.compile(r"\\begin\s*\{(?P<name>tabularx|tabular\*?|longtable|array)\}")
+_TABLE_RULE_COMMANDS = re.compile(
+    r"\\(?:toprule|midrule|bottomrule|hline|addlinespace|endhead|endfirsthead|endfoot|endlastfoot)\b(?:\[[^\]]*\])?"
+    r"|\\cmidrule(?:\([^)]*\))?\{[^}]*\}"
+)
+_TABLE_INLINE_MATH = re.compile(r"(?<!\\)\$[^$]*\$|\\\(.*?\\\)", re.DOTALL)
+
+
+def _read_brace_group(text: str, start: int) -> "Optional[tuple[str, int]]":
+    """``text[start]`` must be '{'. Returns (inside, index after the closing brace)."""
+    if start >= len(text) or text[start] != "{":
+        return None
+    depth = 0
+    for index in range(start, len(text)):
+        char = text[index]
+        if char == "\\":
+            continue
+        if char == "{" and (index == 0 or text[index - 1] != "\\"):
+            depth += 1
+        elif char == "}" and text[index - 1] != "\\":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1:index], index + 1
+    return None
+
+
+def _skip_spaces(text: str, index: int) -> int:
+    while index < len(text) and text[index].isspace():
+        index += 1
+    return index
+
+
+def _column_spec_count(spec: str) -> Optional[int]:
+    """Columns declared by a tabular column specification, or None when the
+    spec uses something this reader doesn't understand. The check is then
+    skipped, never guessed."""
+    count = 0
+    index = 0
+    while index < len(spec):
+        char = spec[index]
+        if char.isspace() or char == "|":
+            index += 1
+        elif char in "@!<>":
+            group = _read_brace_group(spec, _skip_spaces(spec, index + 1))
+            if group is None:
+                return None
+            index = group[1]
+        elif char == "*":
+            repeat = _read_brace_group(spec, _skip_spaces(spec, index + 1))
+            if repeat is None or not repeat[0].strip().isdigit():
+                return None
+            inner = _read_brace_group(spec, _skip_spaces(spec, repeat[1]))
+            if inner is None:
+                return None
+            inner_count = _column_spec_count(inner[0])
+            if inner_count is None:
+                return None
+            count += int(repeat[0]) * inner_count
+            index = inner[1]
+        elif char in "pmb":
+            group = _read_brace_group(spec, _skip_spaces(spec, index + 1))
+            if group is None:
+                return None
+            count += 1
+            index = group[1]
+        elif char in "lcrXS":
+            count += 1
+            index += 1
+        else:
+            return None
+    return count
+
+
+def validate_latex_table_columns(content: str, block_id: Optional[str]) -> None:
+    """Reject a LaTeX tabular/tabularx/longtable fragment whose rows don't have
+    the number of cells its column specification declares, or whose text has
+    a bare '%'.
+
+    This is the LaTeX counterpart of ``validate_markdown_table_columns``,
+    added 2026-11-29 when the writer was told to write tables in LaTeX instead
+    of Markdown pipe tables. A pipe table went through the composer's
+    deterministic converter, which escaped every cell. A LaTeX fragment is
+    used as written. So a missing or extra '&' ("Extra alignment tab") or a
+    bare '%' (it comments out the rest of the row) would otherwise only show
+    up at compile time, where nothing retries just this block.
+
+    Lenient by design: inline math is stripped before counting (a matrix
+    inside $...$ has its own '&'), a row with \\multicolumn is skipped, and
+    an unreadable column spec skips the whole table.
+    """
+    for opening in _LATEX_TABLE_OPEN.finditer(content):
+        name = opening.group("name")
+        index = opening.end()
+        if name in ("tabularx", "tabular*"):
+            width = _read_brace_group(content, _skip_spaces(content, index))
+            if width is None:
+                continue
+            index = width[1]
+        index = _skip_spaces(content, index)
+        if index < len(content) and content[index] == "[":
+            close = content.find("]", index)
+            if close == -1:
+                continue
+            index = _skip_spaces(content, close + 1)
+        spec_group = _read_brace_group(content, index)
+        if spec_group is None:
+            continue
+        spec, body_start = spec_group
+        columns = _column_spec_count(spec)
+        if not columns:
+            continue
+        end = content.find(f"\\end{{{name}}}", body_start)
+        body = content[body_start:end if end != -1 else len(content)]
+        if re.search(r"(?<!\\)%", body):
+            raise ValueError(
+                f"Block '{block_id}': the LaTeX table contains a bare '%', which comments out "
+                "the rest of its row -- write a literal percent sign as '\\%' (or the word 'percent')."
+            )
+        stripped = _TABLE_RULE_COMMANDS.sub(" ", _TABLE_INLINE_MATH.sub(" ", body))
+        rows = re.split(r"\\\\(?:\s*\[[^\]]*\])?", stripped)
+        for row_number, row in enumerate(rows, start=1):
+            if not row.strip() or "\\multicolumn" in row:
+                continue
+            cells = len(re.findall(r"(?<!\\)&", row)) + 1
+            if cells != columns:
+                raise ValueError(
+                    f"Block '{block_id}': the LaTeX table declares {columns} column(s) "
+                    f"(column spec {spec!r}) but row {row_number} has {cells} cell(s): "
+                    f"{row.strip()[:160]!r}. Every row needs exactly {columns - 1} '&' "
+                    "separator(s) and must end with '\\\\'; escape a literal ampersand as '\\&'."
+                )
+
+
 VALID_WIDTH = re.compile(r"(?:0?\.\d+|1(?:\.0+)?)\\(?:textwidth|linewidth|columnwidth)")
 
 # --- Pre-compile validation constants ---
@@ -1887,6 +2036,7 @@ class LatexAssembler:
             and self.enabled_validators.get("table_columns", True)
         ):
             validate_markdown_table_columns(content, block.block_id)
+            validate_latex_table_columns(content, block.block_id)
         if self.enabled_validators.get("markdown_emphasis", True):
             start = time.perf_counter()
             # An EQUATION block's whole `content` IS a math body, with no
@@ -2455,6 +2605,11 @@ class LatexAssembler:
         # incident this comment accompanies, where \mathbb{R} inside a plain
         # paragraph block failed to compile because amssymb was never loaded.
         packages.update({"graphicx", "hyperref", "cleveref", "amsmath", "amssymb"})
+        # Every prose block may now hold an itemize/enumerate list (see
+        # ALLOWED_ENVIRONMENTS). enumitem makes an optional list argument like
+        # [label=(\alph*)] compile instead of failing, and changes nothing
+        # when no option is given.
+        packages.add("enumitem")
         for section in blueprint.sections:
             for block in section.blocks:
                 if block.kind in {

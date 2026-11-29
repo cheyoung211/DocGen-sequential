@@ -19,6 +19,7 @@ from src.agents.latex_assembler import (
     is_markdown_table,
     persist_markdown_emphasis_pass,
     validate_fragment_environments,
+    validate_latex_table_columns,
     validate_markdown_table_columns,
     validate_no_manual_labels,
     validate_plain_caption,
@@ -275,8 +276,8 @@ def _validate_component_content_shape(
         if not (is_markdown_table(content) or ENVIRONMENT_TOKEN.search(content)):
             raise ValueError(
                 f"Block '{block_id}' is a table/notation_table block but its content "
-                "isn't table-shaped -- write a Markdown pipe table (with a header "
-                "separator row) or a tabular/tabularx/longtable fragment, not prose."
+                "isn't table-shaped -- write a tabularx (or tabular/longtable) "
+                "fragment, not prose."
             )
     elif kind == LayoutBlockKind.EQUATION:
         if not any(char in content for char in _EQUATION_MATH_SIGNAL_CHARS):
@@ -304,7 +305,8 @@ REMEDIATION_HINTS: Dict[str, str] = {
         "Use only the LaTeX commands/environments this block type allows (see "
         "<Content rules by block type>). Prose-only types (paragraph, "
         "key_takeaway, warning, case_study, definition, theorem, proof_sketch) "
-        "may not contain a numbered/labeled display-math or box environment, "
+        "may not contain a numbered/labeled display-math, table or box environment "
+        "(itemize/enumerate lists ARE allowed in them), "
         "even if the instructions ask for something \"numbered\" or \"labeled\" -- "
         "write it as inline math ($...$) instead; a numbered, cross-referenceable "
         "version belongs in a dedicated `equation` block only. In an `equation` block, write "
@@ -318,15 +320,15 @@ REMEDIATION_HINTS: Dict[str, str] = {
         "\"Available cross-reference labels\" instead of inventing a new label."
     ),
     "table_columns": (
-        "Every row of the Markdown table, including the header separator row, "
-        "must have the same number of '|'-delimited columns as the header. A "
-        "raw '|' inside a cell is read as an extra column -- use '\\mid' for a "
-        "conditional-probability or set-builder bar, or '\\|' for a literal pipe."
+        "Rewrite the table as a LaTeX tabularx fragment (see <LaTeX tables>), not a "
+        "Markdown pipe table: one column letter per column, and every row with "
+        "(columns - 1) '&' separators ending in '\\\\'. Use '\\mid' for a "
+        "conditional-probability or set-builder bar."
     ),
     "table_shape": (
-        "Rewrite \"content\" as an actual table: a Markdown pipe table with a "
-        "header row, a '|---|---|' separator row, and data rows -- or a "
-        "tabular/tabularx/longtable fragment. Do not describe the table in prose."
+        "Rewrite \"content\" as an actual table: a LaTeX tabularx fragment with "
+        "\\toprule, a header row, \\midrule, data rows and \\bottomrule (see "
+        "<LaTeX tables>). Do not describe the table in prose."
     ),
     "equation_shape": (
         "Rewrite \"content\" as an actual mathematical expression (using '=', "
@@ -426,6 +428,29 @@ Generate content for exactly the requested layout blocks.
   characters in prose.
 - Return only valid JSON matching the schema below.
 
+<Output format: LaTeX only, never Markdown>
+- Every "content" string is LaTeX source that is compiled exactly as written.
+  It is NOT plain text, and it is NOT Markdown. Markdown syntax is not
+  interpreted: it is printed literally into the PDF. For example, lines that
+  start with "- " are joined into one paragraph with visible hyphens.
+- Write every structure in its LaTeX form (Markdown form => LaTeX form):
+  bulleted lines starting with "- ", "* " or "+ "  =>  \begin{itemize} \item ... \item ... \end{itemize}
+  numbered lines starting with "1. ", "2) " or "(a) "  =>  \begin{enumerate} \item ... \item ... \end{enumerate}
+  a pipe table such as "| a | b |"  =>  a tabularx table (see <LaTeX tables>)
+  "# Heading" or "## Heading"  =>  no heading at all (the Composer owns section headings); at most \textbf{...} opening a sentence
+  **bold** or __bold__  =>  \textbf{...}
+  *italic* or _italic_  =>  \emph{...}
+  `code`  =>  \texttt{...}
+  [text](url)  =>  the text alone
+  "Step 1: ... Step 2: ..." on separate lines  =>  \begin{enumerate} \item ... \end{enumerate}, or separate paragraphs
+- Lists: write \begin{itemize} or \begin{enumerate} with NO optional
+  argument (no [label=...], no [leftmargin=...]), one \item per entry, and
+  close every list you open. Lists may be nested.
+- Paragraphs: separate them with one blank line. A single line break does not
+  start a new line or paragraph in LaTeX.
+- Before returning, re-read every "content": if any line starts with "- ",
+  "* ", "1. " or "#", or contains a "|...|" table row, rewrite it in LaTeX.
+
 <Cross-references and titles>
 - Use \Cref{} or \ref{} only with an exact label listed in
   `available_cross_reference_labels`. Never invent labels.
@@ -458,22 +483,44 @@ Generate content for exactly the requested layout blocks.
   dedicated `equation` block.
 
 <Content rules by block type>
+- paragraph, key_takeaway, warning, case_study, definition: LaTeX prose with
+  inline math. May contain `itemize`/`enumerate` lists (parameters,
+  assumptions, solution steps). No tables, no display-math environments.
+- list: one complete `itemize` or `enumerate` environment.
+- comparison: LaTeX prose, or one `tabularx` table (see <LaTeX tables>)
+  optionally followed by prose. No box or layout environments.
+- table, notation_table: one `tabularx` (or `tabular`) table fragment (see
+  <LaTeX tables>), or a complete table returned by a data tool. No `table`
+  float, caption or label: the Composer adds them.
+- theorem: the statement only; no theorem environment or label. May contain
+  an `enumerate` list of conditions.
+- proof_sketch: the proof steps only; no proof environment. May contain an
+  `enumerate` list of steps.
+- equation: the math body only, or one complete environment that opens math
+  mode itself (`align`, `gather`, `multline`, `equation`). For several
+  aligned lines (a derivation),
+  write `\begin{align}...\end{align}`; never `aligned` or `split`.
+- figure_reference: one sentence referencing an existing supplied asset and
+  figure label; no image or figure environment.
 
-| Type | Required content |
-|---|---|
-| paragraph, key_takeaway, warning, case_study, definition | Prose with inline LaTeX only. |
-| list | Markdown bullets/numbered lines, or a complete `itemize`/`enumerate` fragment. |
-| comparison | Concise prose or a Markdown pipe table; no LaTex layout environments. |
-| table, notation_table | Markdown pipe table, `tabular`/`tabularx` fragment, or complete table returned by a data tool. |
-| theorem | Statement only; no theorem environment or label. |
-| proof_sketch | Proof steps only; no proof environment. |
-| equation | Math body only, or one complete environment that opens math mode itself (`align`, `gather`, `multline`, `equation`). For several aligned lines (a derivation), write `\begin{align}...\end{align}`; never `aligned` or `split`. |
-| figure_reference | One sentence referencing an existing supplied asset and figure label; no image or figure environment. |
-
-For Markdown pipe tables:
-- Every row, including the separator row, has the header's column count.
-- Do not use raw `|` inside cells; use `\mid` in mathematical conditional or
-  set notation, or `\|` when a literal pipe is necessary.
+<LaTeX tables>
+- Write a table like this (booktabs rules, first column `l`, the rest `X`):
+  \begin{tabularx}{\linewidth}{@{}lXX@{}}
+  \toprule
+  \textbf{Term} & \textbf{Meaning} & \textbf{Example} \\
+  \midrule
+  $a_n$ & the $n$-th term & $a_n = 1/n$ \\
+  $L$ & the limit & $L = 0$ \\
+  \bottomrule
+  \end{tabularx}
+- The column specification has exactly one letter per column, and EVERY row
+  has exactly that many cells: (number of columns - 1) `&` separators, then
+  `\\` at the end of the row.
+- Escape LaTeX special characters in cell text: `\%`, `\&`, `\_`, `\#`. A
+  bare `%` comments out the rest of the row, and a bare `&` adds a column.
+- No vertical rules (`|`) in the column specification, and no `\hline`; use
+  \toprule, \midrule and \bottomrule only. Inside math, write a conditional or
+  set-builder bar as `\mid`.
 
 <Calculations>
 - When a block STATES A COMPUTED NUMBER (a sum, mean, product, difference,
@@ -503,7 +550,7 @@ For Markdown pipe tables:
   placeholder.
 - The number after a result placeholder must end at a space, punctuation, a
   closing math delimiter (`$`, `\)`, `\]`, `\end{...}`), or the end of a table
-  cell. In a Markdown pipe table write the cell as `| [[calc:tot]] |`. Never put
+  cell. In a table write the cell as `[[calc:tot]] &` or `[[calc:tot]] \\`. Never put
   `\%`, `^`, `_`, `/`, a letter, or a digit directly after [[calc:...]] for a
   RESULT: write a percentage as "[[calc:p]] percent".
 - Numbers you do not compute (given data, definitions) are written normally.
@@ -2363,6 +2410,7 @@ rather than guessing its content):
         ):
             try:
                 validate_markdown_table_columns(content_block.content, block_id)
+                validate_latex_table_columns(content_block.content, block_id)
             except ValueError as exc:
                 errors.append(SemanticBlockError("table_columns", block_id, str(exc)))
 
