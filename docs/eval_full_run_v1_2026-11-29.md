@@ -118,3 +118,69 @@
 4. **Planner의 kind–component 짝 오류**(`comparison`+`tabularx`)가 3회 반복되면 run 전체가 끝나 버립니다(4건).
    - 쉼표로 묶은 `\Cref` label은 pre-compile에서 run을 끝냅니다(2건).
 5. **required_sections 지표**는 어휘 기반이라 과소추정합니다. 논문 표에 쓰기 전에 의미 기반 판정과 비교해 검증해야 합니다.
+
+---
+
+# 긴 문서 benchmark 실행 — benchmark_v2_long (160개), 2026-11-29
+
+- 실행: `outputs/long_run_11291555_11291555/`
+  - 코드는 10a8cec(clean)이고, 설정은 v1과 같은 기본값입니다.
+  - 8 shard로 약 65분 걸렸습니다.
+- 기본 지표: `evaluation/foundation_metrics/long_run_11291555_11291555_foundation_metrics_eval.json`
+- 데이터 구성:
+  - basic, intermediate, advanced 120개는 **v1과 내용이 완전히 같은 항목**입니다. 이 부분은 v1의 두 번째 실행으로 볼 수 있습니다.
+  - 여기에 **extreme 40개**가 추가됩니다: 목표 12쪽, 5000–8000단어, 10절, 구성요소 6개.
+
+## 1. 완주
+
+| 난이도 | PDF | 문서당 시간 (중앙값) | 문서당 토큰 (중앙값) |
+|---|---|---|---|
+| basic | 40/40 | 118 s | 34k |
+| intermediate | 37/40 | 160 s | 50k |
+| advanced | 31/40 | 208 s | 56k |
+| extreme | 32/40 | 212 s | 61k |
+| 합계 | **140/160 (87.5%)** | | |
+
+- 같은 120개 기준 PDF 성공은 v1 107개, v2 108개로 거의 같습니다.
+- 실패는 어려운 문서에 몰려 있습니다: advanced 9, extreme 8, intermediate 3.
+
+| 실패 원인 | 건수 |
+|---|---|
+| Pre-compile: 정의되지 않은 label | **9** |
+| Planner 스키마 오류 | 3 |
+| Planner kind–component 반복 | 2 |
+| 초안 실패 (`table_columns` 2, `forbidden_environment` 1) | 3 |
+| 컴파일 (`missing_math_delimiter` 2, 기타 1) | 3 |
+
+- Pre-compile label 오류 9건은 이번에 쉼표 묶음이 아니었습니다.
+- 대부분 접두사 없이 block id를 그대로 참조했거나(`blo_ex1_block`), 다른 접두사를 붙였거나, 존재하지 않는 대상(`thm:blo_theorem`)을 참조했습니다.
+
+## 2. 문서 형태
+
+| 난이도 | 목표 단어 | 실제 단어 (중앙값) | 최소 미달 | 단어/절 |
+|---|---|---|---|---|
+| basic | 1200–2200 | 1146 | 25/40 | 229 |
+| intermediate | 2200–3800 | 1757 | 30/37 | 220 |
+| advanced | 3500–6000 | 1966 | 31/31 | 197 |
+| extreme | 5000–8000 | **2172** (1066–3455) | **32/32** | 217 |
+
+- 길이 문제는 v1과 같습니다. 절당 약 200단어로 고정되어 있어, extreme도 목표 최소치의 약 43%에 그칩니다.
+- extreme 문서의 쪽수(중앙값 9쪽)는 대부분 장 시작 쪽과 float로 생긴 여백 때문입니다.
+  - fin_econ_market_structure_0034에서 직접 확인했습니다: 11쪽 중 2쪽이 거의 비어 있습니다.
+- extreme에서만 늘어난 것은 표(중앙값 2개)와 교차참조(14.5개) 정도입니다.
+- 처리되지 않은 markdown 목록이 있는 문서는 98/140(70%, v1은 62%)이고, 처리되지 않은 markdown 표가 있는 문서는 8개입니다.
+- PDF에 "??"는 0건입니다.
+
+## 3. 계약 / 검증
+
+- 계약 충족(contract satisfaction):
+  - overall 0.875, required_sections 0.77(어휘 기반이라 과소추정), required_components 0.86, terminology 0.99, notation 0.89.
+  - 누락 상위: 표 36, figure 19(image 끔), warning 9, comparison 6.
+- 계산 claim: 770개 선언, PASS 484, FAIL 285, UNKNOWN 1.
+  - FAIL 비율은 mathematics 49%, stats_ml 44%로 높고, fin_econ은 19%로 낮습니다.
+  - FAIL을 만드는 extraction 구조는 v1과 같아서 대부분 오탐일 것으로 봅니다. 이번 실행에서는 표본을 따로 대조하지 않았습니다.
+- 수리:
+  - 시도 211회, 적용 24회, `text_error_confirmed` 167회.
+  - **본문을 바꾼 math 수리는 0회**입니다.
+- Controller 종료: `resolved` 59, `unresolved_remaining` 81.
+- Reference 의무 100건이 모두 PASS했습니다.
