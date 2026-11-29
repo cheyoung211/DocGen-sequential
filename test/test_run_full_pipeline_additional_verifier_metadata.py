@@ -80,6 +80,7 @@ class PlannerPromptHashTest(unittest.TestCase):
             PLANNER_NO_IMAGES_PROMPT,
             PLANNER_REQUIRED_SECTIONS_PROMPT,
             PLANNER_STRATEGY_PROMPT,
+            PLANNER_WORD_BUDGET_PROMPT,
         )
 
         combined = (
@@ -87,6 +88,7 @@ class PlannerPromptHashTest(unittest.TestCase):
             + PLANNER_NO_IMAGES_PROMPT
             + PLANNER_REQUIRED_SECTIONS_PROMPT
             + PLANNER_LEGACY_OUTPUT_FORMAT_PROMPT
+            + PLANNER_WORD_BUDGET_PROMPT
         )
         expected = hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
         self.assertEqual(rfp._planner_prompt_hash(), expected)

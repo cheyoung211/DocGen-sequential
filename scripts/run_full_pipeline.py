@@ -18,12 +18,14 @@ sys.path.append(str(REPO_ROOT))
 
 from src.common.state import DocumentGraph, NodeStatus, NodeType, DocumentNode
 from src.common.schemas import PlannerInput, TemplateSpec
+from src.common.word_budget import count_prose_words
 from src.agents.planner import (
     DEFAULT_ENABLED_PLANNER_VALIDATORS,
     PLANNER_LEGACY_OUTPUT_FORMAT_PROMPT,
     PLANNER_NO_IMAGES_PROMPT,
     PLANNER_REQUIRED_SECTIONS_PROMPT,
     PLANNER_STRATEGY_PROMPT,
+    PLANNER_WORD_BUDGET_PROMPT,
     PlannerAgent,
 )
 from src.agents.text_agent import DEFAULT_ENABLED_VALIDATORS, SYSTEM_PROMPT, TextAgent
@@ -159,8 +161,62 @@ def _planner_prompt_hash() -> str:
         + PLANNER_NO_IMAGES_PROMPT
         + PLANNER_REQUIRED_SECTIONS_PROMPT
         + PLANNER_LEGACY_OUTPUT_FORMAT_PROMPT
+        + PLANNER_WORD_BUDGET_PROMPT
     )
     return hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
+
+
+def _word_budget_report(project_dir: Path) -> Optional[Dict[str, Any]]:
+    """Per-section length budget vs. what was actually drafted, for
+    ``AdditionalVerifierRunMetadata.word_budget_report``.
+
+    Read entirely from files the run has already written: ``plan.json``
+    (the Planner's normalized ``target_words`` and its ``word_budget``
+    record) and each drafted section's final ``<id>.blocks.json``. So it
+    also works on a failed run, for the sections that got drafted. Words are
+    counted with the same ``count_prose_words`` TextAgent uses for the
+    remaining budget on a partial regeneration. Returns None when the plan
+    has no budget (no target_length, or no plan.json yet). Never raises: a
+    reporting field must not change a run's outcome.
+    """
+    try:
+        plan_path = project_dir / "plan.json"
+        if not plan_path.is_file():
+            return None
+        blueprint = json.loads(plan_path.read_text(encoding="utf-8")).get("blueprint") or {}
+        record = blueprint.get("word_budget")
+        if not record:
+            return None
+        sections = []
+        for section in blueprint.get("sections") or []:
+            section_id = section.get("section_id")
+            blocks_path = project_dir / "sections" / f"{section_id}.blocks.json"
+            actual = None
+            if blocks_path.is_file():
+                blocks = json.loads(blocks_path.read_text(encoding="utf-8")).get("blocks") or []
+                actual = sum(count_prose_words(block.get("content") or "") for block in blocks)
+            target = section.get("target_words")
+            sections.append({
+                "section_id": section_id,
+                "target_words": target,
+                "actual_words": actual,
+                "ratio": round(actual / target, 3) if actual is not None and target else None,
+            })
+        drafted = [s for s in sections if s["actual_words"] is not None]
+        actual_total = sum(s["actual_words"] for s in drafted)
+        target_drafted = sum(s["target_words"] or 0 for s in drafted)
+        return {
+            **{key: record.get(key) for key in (
+                "min_words", "max_words", "target_total", "planned_total", "final_total", "adjustments"
+            )},
+            "sections_drafted": len(drafted),
+            "actual_total": actual_total,
+            "actual_vs_target_of_drafted": round(actual_total / target_drafted, 3) if target_drafted else None,
+            "sections": sections,
+        }
+    except Exception as exc:  # noqa: BLE001 -- reporting only
+        print(f"[Pipeline] Warning: word budget report failed: {exc}")
+        return None
 
 
 def _build_run_result(
@@ -245,6 +301,7 @@ def _build_run_result(
             execution_mode=execution_mode,
             controller_policy=controller_policy,
             controller_episodes=controller_episodes,
+            word_budget_report=_word_budget_report(project_dir),
             planner_prompt_hash=_planner_prompt_hash(),
             text_agent_enabled_validators_snapshot=dict(text_agent_enabled_validators or {}),
             planner_enabled_validators_snapshot=dict(planner_enabled_validators or {}),
@@ -696,6 +753,7 @@ class DocGenPipeline:
                 allow_figures=self.images_enabled,
                 required_sections=benchmark_item.required_sections if benchmark_item else [],
                 cross_section_dependencies=benchmark_item.cross_section_dependencies if benchmark_item else [],
+                target_length=benchmark_item.target_length if benchmark_item else None,
             )
 
             print("[Pipeline] Phase 1: Planning Document Structure...")

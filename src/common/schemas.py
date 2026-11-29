@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, validator
 from enum import Enum
 
 from src.common.state import DocumentBlueprint
-from src.dataset.schemas import CrossSectionDependency, RequiredSection
+from src.dataset.schemas import CrossSectionDependency, RequiredSection, TargetLength
 
 # Some LLM responses double-escape backslashes when they emit a JSON string
 # whose value itself contains a markdown/LaTeX newline, so json.loads() leaves
@@ -177,6 +177,12 @@ class PlannerInput(BaseModel):
     # is not behind an enabled_validators toggle the way required_sections
     # coverage checking is.
     cross_section_dependencies: List[CrossSectionDependency] = Field(default_factory=list)
+    # Populated from BenchmarkItem.target_length when the request comes from
+    # a benchmark item. When set, the Planner is asked to split the document's
+    # length across its sections by importance (SectionLayout.target_words),
+    # and PlannerAgent._apply_word_budget keeps that split within
+    # [min_words, max_words]. See src/common/word_budget.py.
+    target_length: Optional[TargetLength] = None
 
 class SectionSpec(BaseModel):
     """state.py의 DocumentNode 내 spec 필드에 들어갈 상세 지침"""

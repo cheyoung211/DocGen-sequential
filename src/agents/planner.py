@@ -21,7 +21,8 @@ from src.common.state import (
     block_id_for,
     section_id_for,
 )
-from src.dataset.schemas import CrossSectionDependency, DependencyRelation, RequiredSection
+from src.common.word_budget import budget_target_total, normalize_section_budgets
+from src.dataset.schemas import CrossSectionDependency, DependencyRelation, RequiredSection, TargetLength
 from src.evaluation.event_logger import AttemptTracker, EventLogger
 # Reused as-is from the evaluation layer rather than reimplemented here, so
 # the planner's live "is this required section covered" gate and
@@ -155,6 +156,8 @@ class _WireSectionNode(BaseModel):
     required_tools: List[str]
     level: _SECTION_LEVELS
     blocks: List[_WireBlock]
+    # Prose words for this section; see PLANNER_WORD_BUDGET_PROMPT.
+    target_words: int
 
 
 class _WireFigureSlot(BaseModel):
@@ -250,6 +253,7 @@ def _wire_output_to_plan_data(wire: dict) -> dict:
             "title": section_node["title"],
             "level": section_node["level"],
             "blocks": section_node["blocks"],
+            "target_words": section_node.get("target_words"),
         })
 
     return {
@@ -592,6 +596,7 @@ You MUST return a JSON object that matches the PlannerOutput schema:
         "section_id": "an existing SECTION or SUBSECTION node id",
         "title": "The same section title",
         "level": "section | subsection | subsubsection | chapter",
+        "target_words": 400,
         "blocks": [
           {{
             "id": "unique_block_id",
@@ -657,6 +662,34 @@ section's `key_points`/`instructions` (and its blocks', where relevant).
 Additional sections beyond the required ones are fine.
 """
 
+# Appended only when PlannerInput.target_length is set. Before this existed,
+# the only length signal anywhere in generation was a sentence in
+# global_context. Sections came out at about 200 words each whatever the
+# requested length (docs/eval_full_run_v1_2026-11-29.md section 2).
+PLANNER_WORD_BUDGET_PROMPT = """
+### Length Budget
+The whole document must contain {min_words}-{max_words} words of prose; plan for about {target_total} words.
+Give EVERY section in `blueprint.sections` an integer `target_words`: the number of prose words
+that section must contain. TextAgent is told exactly this number when it drafts the section, so
+the sum of the sections' `target_words` IS the document's length.
+
+Distribute the budget by importance, not evenly:
+- Sections that carry the document's substance get the largest shares, often 1.5-2.5x the
+  average. Examples: core analysis, formal definitions with their discussion, derivations,
+  theorems and proof sketches, worked examples and case studies, comparative interpretation.
+- Framing sections get smaller shares, often 0.5-0.8x the average: enough to do their job
+  without padding. Examples: introduction, prerequisites and notation, summary, limitations.
+- Tables and displayed equations hold few prose words. A section built around a table still
+  needs prose to introduce and interpret it, but needs less than a section of analysis.
+
+The `target_words` of all sections should add up to about {target_total}. Any total from
+{min_words} to {max_words} is acceptable.
+Give each section enough prose-bearing blocks to carry its budget. One `paragraph`,
+`case_study`, `definition`, `proof_sketch`, `warning` or `key_takeaway` block comfortably holds
+150-300 words, so a 700-word section needs several such blocks, not one or two.
+"""
+
+
 class PlannerAgent:
     """
     Transforms a user query into an initial Document Graph structure.
@@ -721,6 +754,13 @@ class PlannerAgent:
             system_prompt += PLANNER_NO_IMAGES_PROMPT
         if planner_input.required_sections:
             system_prompt += PLANNER_REQUIRED_SECTIONS_PROMPT
+        if planner_input.target_length is not None:
+            length = planner_input.target_length
+            system_prompt += PLANNER_WORD_BUDGET_PROMPT.format(
+                min_words=length.min_words,
+                max_words=length.max_words,
+                target_total=budget_target_total(length.min_words, length.max_words),
+            )
         if not use_structured:
             system_prompt += PLANNER_LEGACY_OUTPUT_FORMAT_PROMPT
 
@@ -769,6 +809,7 @@ class PlannerAgent:
                     required_sections=planner_input.required_sections,
                     cross_section_dependencies=planner_input.cross_section_dependencies,
                 )
+                self._apply_word_budget(plan, planner_input.target_length)
                 tracker.record_success(attempt)
                 return plan
             except Exception as exc:
@@ -972,6 +1013,33 @@ class PlannerAgent:
             self._wire_cross_section_dependencies(
                 plan, blueprint, required_sections or [], cross_section_dependencies
             )
+
+    @staticmethod
+    def _apply_word_budget(plan: PlannerOutput, target_length: Optional[TargetLength]) -> None:
+        """Fix each section's ``target_words`` against the requested length.
+
+        This is wiring, not a QA gate. It never rejects a plan, so a budget
+        that is off can't cost a Planner attempt or abort a run. The way a
+        repeated component/kind mistake does (4 runs in the v1 full run).
+        ``normalize_section_budgets`` keeps the Planner's relative split and
+        only rescales when the total is outside ``[min_words, max_words]``.
+        The record of what was planned and changed goes on
+        ``blueprint.word_budget``.
+
+        Without a ``target_length``, the Planner's own numbers (if any) are
+        left as they are, and nothing is recorded.
+        """
+        if target_length is None:
+            return
+        sections = plan.blueprint.sections
+        budgets, record = normalize_section_budgets(
+            {section.section_id: section.target_words for section in sections},
+            target_length.min_words,
+            target_length.max_words,
+        )
+        for section in sections:
+            section.target_words = budgets.get(section.section_id)
+        plan.blueprint.word_budget = record
 
     def _wire_cross_section_dependencies(
         self,

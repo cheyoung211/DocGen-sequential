@@ -32,6 +32,7 @@ from src.common.schemas import (
     ToolResponse,
 )
 from src.common.state import DocumentGraph, LayoutBlock, LayoutBlockKind, NodeStatus, SectionLayout
+from src.common.word_budget import count_prose_words
 from src.core.math_declarations import (
     MathDeclarationError,
     RenderedCalculations,
@@ -1838,6 +1839,65 @@ class TextAgent:
         node.spec["dependency_versions_used"] = versions_used
         return "\n".join(lines) if lines else "(none)"
 
+    @staticmethod
+    def _word_budget_notice(
+        node_id: str,
+        graph: DocumentGraph,
+        layout_blocks: List[LayoutBlock],
+        accepted_blocks: Dict[str, ContentBlock],
+    ) -> str:
+        """This section's length budget, as the prompt states it.
+
+        The budget is the Planner's ``SectionLayout.target_words`` (see
+        src/common/word_budget.py). On a first draft, every block is pending
+        and the whole budget applies. When only some blocks are regenerated
+        (a retry of rejected blocks, or a repair through
+        ``regenerate_blocks``), the approved blocks' prose words, measured
+        with ``count_prose_words``, are subtracted. The regenerated blocks
+        then neither shrink the section nor balloon past its budget.
+        Returns "" when there's no budget, e.g. an old plan or a request
+        without a target_length.
+        """
+        if graph.blueprint is None:
+            return ""
+        layout = next(
+            (section for section in graph.blueprint.sections if section.section_id == node_id), None
+        )
+        if layout is None or not layout.target_words:
+            return ""
+        total = layout.target_words
+        guidance = (
+            "Put the words in the prose-bearing blocks (paragraph, definition, theorem, "
+            "proof_sketch, case_study, warning, key_takeaway, comparison); a table or "
+            "equation block needs only what its content requires. Reach the length by "
+            "developing the content: motivation, intermediate reasoning steps, interpretation "
+            "of results, concrete examples, and connections to other sections. Never reach it "
+            "by repeating sentences or adding filler. Math, table rules and LaTeX commands do "
+            "not count as words."
+        )
+        if not accepted_blocks:
+            low, high = int(round(total * 0.85)), int(round(total * 1.15))
+            return (
+                f"\nLength budget: this section must contain about {total} words of prose "
+                f"in total across the blocks below (acceptable range {low}-{high}). "
+                f"{guidance}\n"
+            )
+        approved_words = sum(count_prose_words(block.content) for block in accepted_blocks.values())
+        remaining = total - approved_words
+        if remaining >= 40 * max(1, len(layout_blocks)):
+            share = (
+                f"the block(s) below should add about {remaining} words of prose between them"
+            )
+        else:
+            share = (
+                "the block(s) below should stay proportionate to their instructions "
+                "rather than add much length"
+            )
+        return (
+            f"\nLength budget: this section's budget is about {total} words of prose. The "
+            f"already-approved blocks hold about {approved_words}, so {share}. {guidance}\n"
+        )
+
     def _build_prompt_from_node(
         self,
         node: Any,
@@ -1891,6 +1951,7 @@ class TextAgent:
         ]
 
         dependency_context = self._build_dependency_context(node, graph)
+        length_budget = self._word_budget_notice(node.id, graph, layout_blocks, accepted_blocks)
 
         if block_errors:
             # Attributable failures: each block gets its own error text plus
@@ -1947,7 +2008,7 @@ class TextAgent:
 - Required tools: {json.dumps(node.spec.get('required_tools', []), ensure_ascii=False)}
 - Parent context: {parent_context}
 - Prior completed context: {graph.get_full_context(node.id)}
-{accepted_summary}
+{accepted_summary}{length_budget}
 Required semantic blocks, in this exact order:
 {json.dumps(planned_blocks, ensure_ascii=False, indent=2)}
 

@@ -165,6 +165,12 @@ class SectionLayout(BaseModel):
     title: str
     level: str = "section"
     blocks: List[LayoutBlock] = Field(default_factory=list)
+    # Prose words this section should contain, as allocated by the Planner
+    # by importance and normalized in PlannerAgent._apply_word_budget (see
+    # src/common/word_budget.py). Shown to TextAgent as this section's length
+    # budget. None means no length target, e.g. plans that predate this field
+    # or a request without a target_length; TextAgent then gets no budget line.
+    target_words: Optional[int] = None
 
     @field_validator("section_id")
     @classmethod
@@ -195,6 +201,11 @@ class DocumentBlueprint(BaseModel):
     sections: List[SectionLayout] = Field(default_factory=list)
     figure_slots: Dict[str, FigurePlacement] = Field(default_factory=dict)
     layout_policy: Dict[str, Any] = Field(default_factory=dict)
+    # Record of how the sections' target_words were set: the requested range,
+    # what the Planner planned, and any rescaling. This is the `record` that
+    # word_budget.normalize_section_budgets returns. None when the request had
+    # no target_length.
+    word_budget: Optional[Dict[str, Any]] = None
 
     def section_for_figure(self, figure_id: str) -> Optional[str]:
         """Return the only section authorized to render ``figure_id``."""

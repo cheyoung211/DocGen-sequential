@@ -318,6 +318,11 @@ class AdditionalVerifierRunMetadata(BaseModel):
     #: controller mode: one report per episode (steps, actions, finish
     #: reason, unresolved artifacts, registered vs live-verdict checks)
     controller_episodes: Optional[List[Dict[str, Any]]] = None
+    #: per-section length budget (the Planner's normalized target_words)
+    #: vs. prose words actually drafted, built from plan.json and the final
+    #: blocks.json files by run_full_pipeline._word_budget_report; None when
+    #: the request had no target_length
+    word_budget_report: Optional[Dict[str, Any]] = None
     planner_prompt_hash: Optional[str] = None
     text_agent_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)
     planner_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)
