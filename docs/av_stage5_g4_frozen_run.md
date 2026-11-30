@@ -68,6 +68,76 @@ done
 - 산출물: `outputs/g4_frozen_<MMDDHHMM>/` (git에 넣지 않음). request id는 `<sample_id>/sample_<index>`다.
 - run마다 `math_verification.json`에 `checked_artifact_versions`와 `dependency_mapping`이 남는다. 따라서 문서 품질 과제와 verifier 판정 과제를 모두 만들 수 있다.
 
-## 3. 결과
+## 3. 결과 (`outputs/g4_frozen_11301513`, 2026-11-30 15:13–16:58)
 
-(run이 끝나면 채운다.)
+- 160개 모두 실행했다.
+- run 기록 160개 모두 `code_commit=519b0fa`, `git_dirty=False`, `rubric_version=av_rubric_v1`이다.
+- `math_verification.json`이 있는 153개 모두 `checked_artifact_versions`·`dependency_mapping`을 가진다. 7개는 초안 전에 끝나 보고서가 없다.
+
+### 3.1 완주
+
+| 난이도 | PDF |
+|---|---|
+| basic | 39/40 |
+| intermediate | 38/40 |
+| advanced | 35/40 |
+| extreme | 33/40 |
+| 합계 | **145/160 (90.6%)** |
+
+이전 같은 benchmark run(`long_run_11291555`, `10a8cec`)에서는 140/160이었다.
+
+| 실패 원인 | 건수 |
+|---|---|
+| 컴파일: `Missing $ inserted` | 4 |
+| 컴파일: `align` 위치 오류 | 1 |
+| 컴파일: 표 열 수 초과 | 1 |
+| 초안 실패 (블록 검사 3회 실패) | 3 |
+| Planner 스키마 오류 (`blueprint` 누락 2, `spec`이 문자열 1) | 3 |
+| Planner `comparison`+`tabularx` 반복 | 1 |
+| Pre-compile 미정의 label (`eq:de_ratio`, 접두어 없는 `blo_sc_calc`) | 2 |
+
+**새로 생긴 실패 유형: 기호표의 `$` 누락 (4건)**
+- 작성 agent가 `notation_table`을 LaTeX `tabularx`로 직접 쓰면서 `x_i`, `b_j` 같은 셀을 `$` 없이 썼다.
+- LaTeX-only 변경(`c35e04f`) 전에는 Markdown 표를 composer가 변환했다. 지금은 LaTeX 표를 쓴 그대로 쓴다.
+- 이 셀은 아무 검사에도 걸리지 않는다.
+  - `bare_math_notation`은 수식 전용 명령만 본다. `_`, `^`는 일부러 보지 않는다.
+  - `table_columns`는 열 수만 본다.
+- 컴파일 수리 2회로도 고쳐지지 않았다.
+- 고정한 설정에 들어 있는 결함이므로 이번 run에서는 고치지 않았다.
+
+### 3.2 길이 (PDF 문서, `word_budget_report.actual_total`)
+
+| 난이도 | 목표 | 중앙값 (범위) | 최소 미달 | 최대 초과 |
+|---|---|---|---|---|
+| basic | 1200–2200 | 1985 (1389–2566) | 0/39 | 14/39 |
+| intermediate | 2200–3800 | 3869 (2622–5003) | 0/38 | 20/38 |
+| advanced | 3500–6000 | 5505 (3518–7641) | 0/35 | 11/35 |
+| extreme | 5000–8000 | 7098 (4650–9959) | 3/33 | 10/33 |
+
+- 이전 run에서는 advanced·extreme 문서가 모두 최소 길이에 못 미쳤다(extreme 중앙값 2172).
+- 이번에는 최소 미달이 3/145이다.
+- 대신 최대 초과가 55/145(38%)다. 단어 예산 pilot에서 본 "범위 상단 계획 + 작성 초과"와 같은 현상이다.
+
+### 3.3 검증·형식 (PDF 145개)
+
+- **계산 claim:**
+  - 1088개 중 PASS 725, FAIL 363, UNKNOWN 0이다.
+  - 수리: 시도 308회, 적용 36회.
+  - 계산 요약이 `verified`인 문서는 4개다.
+  - FAIL의 성격(추출 오독 비율)은 이번 run에서 표본 대조를 하지 않았다.
+- **인용 의무:**
+  - 106개 중 PASS 105, FAIL 0, UNKNOWN 1이다.
+  - 인용 수리는 14회 시도해 14회 모두 적용됐다.
+  - 순서 의무는 0건이다.
+- **controller 종료:** 첫 episode 기준 `resolved` 59, `unresolved_remaining` 86이다.
+- **`markdown_structure`:**
+  - 블록을 돌려보낸 횟수는 49회다.
+  - 2회 뒤에도 Markdown이 남아 그대로 둔 블록이 3개(3개 문서)다.
+  - 이 값은 검출기 기준이다. 이전 run의 "목록이 남은 문서 70%"는 PDF 렌더링 기준이라 직접 비교할 수 없다.
+- **비용:** 문서당 토큰 중앙값은 72k, 시간 중앙값은 244초다. 전체 실행에는 1시간 45분이 걸렸다.
+
+### 3.4 G 다음 단계에 쓰일 것
+
+- 이 run에서 문서 품질 과제와 verifier 판정 과제를 모두 만들 수 있다.
+- dev와 test의 구분(G3)은 사용자가 관리한다.
+- 평가할 문서 표본과 규모는 아직 정하지 않았다.
