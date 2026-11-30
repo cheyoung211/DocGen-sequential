@@ -22,3 +22,6 @@ langgraph==1.2.16
 
 # Dev/test only, used by test/dataset/*.
 pytest>=8.0
+
+# src/evaluation/gold_labels.py (G2 human gold labels in Excel).
+openpyxl==3.1.5

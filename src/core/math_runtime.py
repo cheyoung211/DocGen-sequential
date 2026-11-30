@@ -1642,6 +1642,26 @@ class MathVerificationRuntime:
         out.verified = not unresolved and decided > 0
         return out
 
+    def _checked_artifact_versions(self, evidence: List[Evidence]) -> Dict[str, Dict[str, Any]]:
+        """``"<artifact_id>@v<version>" -> {artifact_id, version, kind,
+        content}`` for every checked artifact version and every input
+        version a verdict read. ``content`` is ``None`` when the store has
+        no such version (it is never guessed from a newer one)."""
+        versions: Dict[str, Dict[str, Any]] = {}
+        for item in evidence:
+            for ref in [item.checked_artifact, *item.input_versions]:
+                key = f"{ref.artifact_id}@v{ref.version}"
+                if key in versions:
+                    continue
+                stored = self.store.get_version(ref.artifact_id, ref.version)
+                versions[key] = {
+                    "artifact_id": ref.artifact_id,
+                    "version": ref.version,
+                    "kind": ref.kind.value,
+                    "content": stored.content if stored is not None else None,
+                }
+        return versions
+
     def write_report(
         self,
         project_dir: Path,
@@ -1663,6 +1683,17 @@ class MathVerificationRuntime:
             "evidence": [e.model_dump() for e in checkpoint.evidence],
             "tool_calls": [c.model_dump(mode="json") for c in checkpoint.tool_calls],
             "costs": [c.model_dump() for c in checkpoint.costs],
+            # G2: the exact content each verdict was about (the checked
+            # version and the source versions it read), so a human can label
+            # the SAME version the verifier judged -- usually the pre-repair
+            # one, which the section files on disk no longer hold
+            "checked_artifact_versions": self._checked_artifact_versions(checkpoint.evidence),
+            # G2/G4: the requirement -> generated-artifact mapping the checks
+            # used, saved so evaluation never has to re-derive it with a
+            # mapping rule that may have changed since the run
+            "dependency_mapping": (
+                self.dependency_report.model_dump(mode="json") if self.dependency_report is not None else None
+            ),
         }
         path = project_dir / "math_verification.json"
         project_dir.mkdir(parents=True, exist_ok=True)
