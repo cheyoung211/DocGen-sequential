@@ -57,7 +57,9 @@ There were two causes:
   - After the prompt fix in 33d9cf9, the 3 affected items were rerun (`outputs/table_pilot_11291813_*`). This rerun had 3 column-check failures, down from 11.
   - One of the 3 rerun items failed for an existing reason, an undefined label `eq:blo_merge-eq-1`.
 
-## Proposal (not implemented)
+## Proposal
+
+The detect-and-retry part was implemented on 2026-11-30, with at most 2 retries and no conversion (the user's decision). See docs/markdown_structure_check_2026-11-30.md.
 
 A prompt alone does not reach zero. The same was true of Markdown emphasis, which is why that already has a validator. The proposal is to use the same mechanism for list structure:
 
