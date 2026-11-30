@@ -106,8 +106,8 @@ class SchemaRoundTripTest(unittest.TestCase):
         # rubric_version defaults to the CURRENT Gold Labeling draft's own
         # identifier, not None -- "no rubric_version" would wrongly read as
         # "no rubric exists at all" when a real (if unfinalized) one does.
-        self.assertEqual(metadata.rubric_version, "gold_labeling_draft_2026-10-26")
-        self.assertFalse(metadata.rubric_finalized)
+        self.assertEqual(metadata.rubric_version, "av_rubric_v1")
+        self.assertTrue(metadata.rubric_finalized)
         self.assertEqual(_round_trip(metadata), metadata)
 
     def test_additional_verifier_run_metadata_full_shape_round_trips(self) -> None:

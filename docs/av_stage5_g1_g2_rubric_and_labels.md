@@ -1,8 +1,8 @@
-# 순서 5 / G1·G2: 평가 rubric 초안과 라벨 형식
+# 순서 5 / G1·G2: 평가 rubric(v1)과 라벨 형식
 
 날짜: 2026-11-30. 계획: Notion "Revision (Additional verifiers)" §5의 G1·G2.
 
-- G1 rubric: **초안 v0.1** `av_rubric_v0.1_draft_2026-11-30`. 아직 확정하지 않았다(`RUBRIC_FINALIZED = False`). §9의 질문에 답을 받은 뒤 확정한다.
+- G1 rubric: **`av_rubric_v1`로 확정**(2026-11-30, `RUBRIC_FINALIZED = True`). 초안 v0.1(`av_rubric_v0.1_draft_2026-11-30`, 커밋 `94dee36`)에 §9의 답을 반영했다. run 기록(`AdditionalVerifierRunMetadata`)의 `rubric_version` / `rubric_finalized` 기본값도 이 값으로 바꿨다. 이후 규칙을 바꾸면 버전을 새로 올린다.
 - G2 라벨 형식: 구현했다. 코드는 `src/evaluation/gold_rubric.py`, `src/evaluation/gold_labels.py`에 있다.
 - G3–G5는 이번 범위가 아니다.
 
@@ -15,6 +15,13 @@
 | `must_reuse` | 사람 평가에서 실제 재사용 여부를 **판정하지 않는다**. 과제를 만들지 않는다. |
 | 라벨링 도구 | 엑셀 |
 | 평가자 | 본인 단독, 일부만 2차 평가 (§6) |
+| component `depends_on` (Q1) | **인용만 본다.** 내용만 다시 쓰고 인용하지 않으면 fail |
+| 다른 섹션의 required point (Q2) | pass, 위치를 사유에 적는다 (R3 확정) |
+| 2차 평가 수 (Q3) | 기준별 20%, 최소 10개 (초안 그대로). 2차 평가자는 아직 정하지 않았다 |
+| 계산 정확성 단위 (Q4) | 문서당 한 번 판정한다 |
+| DEP-CONS 범위 (Q5) | 값·의미·가정·범위를 모두 본다 |
+| 길이 (Q6) | 사람 평가에서 뺀다 |
+| 확정 (Q7) | 확정과 함께 run 기록의 rubric 버전도 바꾼다 → `av_rubric_v1` |
 
 ## 1. 두 가지 평가
 
@@ -39,7 +46,7 @@
 | R0 | 빈칸은 미평가다. `fail`과 `unknown`에는 사유를 적는다. `fail`에는 근거 위치(파일·줄 또는 섹션·블록)도 적는다. | 모든 샘플이 위치와 함께 기록됨 |
 | R1 | **섹션 단위 인용 인정.** component가 있는 섹션을 `\Cref{sec:...}`로 인용하면 그 component를 인용한 것으로 본다. | sample_000 definition_core, sample_005 equation_core, sample_007 definition_core |
 | R2 | **인접 결과식 label 인정.** label이 없는 결과 박스는, 그 결과를 뒷받침하는 바로 옆 수식 label을 인용하면 박스를 인용한 것으로 본다. | sample_002·003·004 boxed_result |
-| R3 | required point가 해당 섹션에 없어도 문서의 다른 곳에서 충족되면 pass다. 실제 위치를 사유에 적는다. (Q2로 확인 필요) | sample_002 formal_setup (사용자 판단) |
+| R3 | required point가 해당 섹션에 없어도 문서의 다른 곳에서 충족되면 pass다. 실제 위치를 사유에 적는다. | sample_002 formal_setup (사용자 판단, Q2로 확정) |
 | R4 | 용어: 대소문자·단복수 변주와, 부가 설명으로 병기한 동의어는 위반이 아니다. 정해진 용어를 다른 말로 대체하면 위반이다. | 위반: sample_000 "error term". 위반 아님: sample_001, 002, 008 |
 | R5 | 표기: 같은 대상을 다른 기호로 바꿔 쓰면 위반이다. 별개의 예제가 그 표기를 쓰지 않는 것은 표기 위반이 아니다. | 위반: sample_003, 007(u/U), 008(Δ%/RG). 위반 아님: sample_002 |
 | R6 | 계산은 평가자가 직접 다시 계산한다. `fail`이면 본문 값과 다시 계산한 값을 함께 적는다. 값은 맞고 표기만 깨졌으면 FMT 항목에서 판정한다. | sample_001, 005. 표기 문제: sample_009 |
@@ -59,10 +66,10 @@
 | `SEC-POINT` | 구조 | required point | 이 required point의 내용이 문서에 있는가? | R3 | — | 불충족: sample_000 prerequisites(limits 누락), sample_004 derivation |
 | `CMP-PRESENT` | 구조 | component | 이 component가 지정된 위치에 실제로 있는가? | | — | 불충족: sample_007 figure_or_timeline |
 | `CMP-REF` | 참조 | component | reference_required인 component를 다른 곳에서 LaTeX 참조 명령으로 인용하는가? | R1, R2 | — (component 단위는 검사하지 않음, 11-27 결정) | sample_000, 002–005, 007 |
-| `CMP-DEP` | 참조 | component 간선 | 의존하는 component가 원래 component를 인용하거나 사용하는가? (Q1) | R1, R2 | — | 불충족: sample_002 worked_example_1. 인용 없이 내용만 재사용해 충족: sample_006 |
+| `CMP-DEP` | 참조 | component 간선 | 의존하는 component가 원래 component를 LaTeX 참조 명령으로 인용하는가? 내용만 다시 쓰고 인용하지 않으면 fail이다. | R1, R2 | — | 불충족: sample_002 worked_example_1. sample_006은 Gold에서 내용 재사용으로 충족이었지만 v1에서는 인용이 없으므로 fail이다 (§5 변경 6) |
 | `DEP-REF` | 참조 | 의존 의무 × target | target 섹션이 source 섹션(또는 그 안의 정의·결과)을 LaTeX 참조 명령으로 인용하는가? | R1, R2 | must_reference | 불충족: sample_005 summary |
 | `DEP-ORDER` | 참조 | 의존 의무 × target | source 섹션이 target 섹션보다 앞에 있는가? | | must_precede | 사례 없음 (benchmark에도 0건) |
-| `DEP-CONS` | 일관성 | 의존 의무 × target | target이 source와 같은 대상에 대해 값·의미·가정·범위를 일관되게 쓰는가? (Q5) | R5 | — (수치만 CONS-VALUE로) | 충족: sample_004·007 limitations_consistent_with_scope |
+| `DEP-CONS` | 일관성 | 의존 의무 × target | target이 source와 같은 대상에 대해 값·의미·가정·범위를 일관되게 쓰는가? | R5 | — (수치만 CONS-VALUE로) | 충족: sample_004·007 limitations_consistent_with_scope |
 | `CONS-VALUE` | 일관성 | 섹션 쌍 (verifier 과제) | 두 섹션에서 같은 대상을 가리키는 기호의 값이 일치하는가? 다른 예제·다른 범위의 값은 `n/a`다. | R5 | shared_value | sample_005 안전계수 2.67 vs 2.5 |
 | `CONS-CONTENT` | 일관성 | 문서 | 다른 섹션을 언급·요약하는 문장이 그 섹션의 실제 내용과 맞는가? | | — | 불충족: sample_008 summary의 CAC 날조 |
 | `HC-TERM` | 일관성 | hard constraint | 이 제약의 용어를 일관되게 쓰는가? | R4 | — | sample_000 위반 |
@@ -76,7 +83,7 @@
 | `FMT-MD-EMPH` | 형식 | 문서 | PDF에 Markdown 강조가 그대로 보이지 않는가? | R11 | markdown_emphasis | sample_001–004, 006, 007, 009 |
 | `FMT-MD-STRUCT` | 형식 | 문서 | PDF에 Markdown 목록·pipe table·`#` 제목이 그대로 보이지 않는가? | R11 | markdown_structure | sample_007·009의 대시 글머리 |
 | `FMT-RENDER` | 형식 | 문서 | PDF가 만들어졌고, 깨진 기호·`??` 참조·잘못 해석된 `$` 같은 렌더링 결함이 없는가? | R8 | — | sample_007 `\nu` 깨짐, sample_009 컴파일 실패 |
-| `CALC-NUM` | 계산 | 문서 (verifier 과제는 claim) | 본문의 수치 계산이 맞는가? | R6 | math_recompute | sample_001 `0.998^999`, sample_005 10배·25배 오류 |
+| `CALC-NUM` | 계산 | 문서 (verifier 과제는 claim) | 본문의 수치 계산이 맞는가? 문서당 한 번 판정하고, 틀린 계산은 모두 사유에 적는다. | R6 | math_recompute | sample_001 `0.998^999`, sample_005 10배·25배 오류 |
 | `MATH-FORM` | 수식 | 문서 | 수식 전개와 유도가 맞고 핵심 단계가 빠지지 않았는가? | R7 | — | sample_002 유도 불완전, sample_004 자기모순, sample_006 좌변 기호 |
 | `LOGIC` | 논리 | 문서 | 증명·논증의 단계가 타당한가? | R7 | — (B6 범위) | sample_000 증명의 `T_n(x)` → `f(x)` 치환 |
 | `REPAIR-DMG` | 복구 | 문서 | 복구 과정에서 정상 내용이 사라지거나 바뀌지 않았는가? | R9 | — | sample_004 손상 |
@@ -87,7 +94,7 @@
 
 - `must_reuse`의 실제 재사용 여부. 사용자 결정에 따라 과제를 만들지 않는다.
 - 자동채점(`contract_result`)의 오류. Gold Labeling 마지막 토글처럼 따로 기록하는 대상이며, 기준이 아니다.
-- 길이. `word_budget_report`가 자동으로 잰다. 사람 평가 항목에 넣지 않았다 (Q6).
+- 길이. `word_budget_report`가 자동으로 잰다. 사람 평가 항목에서 뺐다 (Q6).
 - verification event 자체(몇 번 실패했고 어떻게 복구됐는지). run 기록에 있는 사실이므로 사람이 판정하지 않는다. 사람은 그 결과로 생긴 손상만 판정한다(REPAIR-DMG).
 
 ## 5. Gold Labeling 이력과의 차이
@@ -95,17 +102,18 @@
 기존 10개 라벨은 그대로 둔다(`gold_labeling_draft_2026-10-26`). 새 rubric으로 다시 채점하지 않는다.
 
 1. **Markdown 강조의 분류를 바꿨다.** Gold에서는 forbidden_content 위반으로 적었다. 새 rubric에서는 FMT-MD-EMPH다. benchmark의 금지 항목은 "raw markdown code fences"(코드 펜스)라서 강조와 다르다. 또 같은 기준을 markdown_emphasis verifier가 판정하므로 기준을 맞춰야 precision/recall을 잴 수 있다.
-2. **reuse 판정을 뺐다.** Gold의 cross_section_dependencies에서는 `reuse_core_definition`(must_reuse)을 충족/미충족으로 판정했다(sample_002·006·008 미충족). 사용자 결정으로 이 판정을 하지 않는다. sample_002의 "별개의 예제" 문제는 새 rubric에서 CMP-DEP로 드러날 수 있다 (Q1).
+2. **reuse 판정을 뺐다.** Gold의 cross_section_dependencies에서는 `reuse_core_definition`(must_reuse)을 충족/미충족으로 판정했다(sample_002·006·008 미충족). 사용자 결정으로 이 판정을 하지 않는다. sample_002의 "별개의 예제" 문제는 새 rubric에서 CMP-DEP(인용 없음)로 드러난다.
 3. **calculation_accuracy를 셋으로 나눴다.** 계획 G1에 따라 CALC-NUM, MATH-FORM, LOGIC으로 나눴다.
 4. **contents_consistency를 나눴다.** 다른 섹션 내용의 날조는 CONS-CONTENT, 용어·표기는 HC-*, 형식 결함은 FMT-*로 보낸다.
 5. **error_caused_by_verification**에서는 REPAIR-DMG만 사람 판정으로 남겼다 (§4).
+6. **component 의존(CMP-DEP)은 인용만 본다** (Q1). Gold에서는 내용을 재사용하면 인용이 없어도 충족으로 봤다(sample_006 worked_example_1). v1에서는 fail이다. `must_reuse`와 같은 방향으로, 실제 재사용 여부는 사람 판정 대상이 아니다.
 
 ## 6. 평가자 구성: 본인 단독 + 일부 2차 평가
 
 - **1차 평가자(본인):** 모든 과제를 평가한다.
 - **2차 평가자:** `select_second_rater_tasks`로 기준마다 층화해 고른 일부만 평가한다. 기본값은 기준별 20%, 최소 10개다 (Q3).
   - 1차 라벨이 없는 별도 workbook을 받는다.
-  - 이 pipeline 개발이나 verifier 디버깅에 참여하지 않은 사람이어야 한다.
+  - 이 pipeline 개발이나 verifier 디버깅에 참여하지 않은 사람이어야 한다. (누가 맡을지는 아직 정하지 않았다.)
 - **일치도:** 기준별 일치율과 Cohen's kappa를 낸다(`agreement`).
 - **불일치 처리:**
   1. 두 원래 라벨을 모두 보존한다.
@@ -183,8 +191,8 @@ task_id, 문서 코드(D001 …), 평가 종류, 기준, 대상, 대상 설명, 
 
 ## 8. 테스트
 
-`test/test_gold_labels.py` (14개)
-- 기준 registry: 모든 매핑이 아는 기준을 가리킨다. `must_reuse`는 판정하지 않는다. 이 문서 §3의 기준 목록과 코드가 같다.
+`test/test_gold_labels.py` (15개)
+- 기준 registry: v1 확정 상태와 run 기록 기본값이 같다. CMP-DEP는 인용만 본다. 모든 매핑이 아는 기준을 가리킨다. `must_reuse`는 판정하지 않는다. 이 문서 §3의 기준 목록과 코드가 같다.
 - 문서 품질 과제
   - 기준별 개수, 중복 target 1개로 합침, `must_reuse` 과제 없음, 생성 섹션 힌트
   - key 쪽: `must_reference`는 in_scope와 최종 판정, component는 no_verifier
@@ -202,20 +210,23 @@ task_id, 문서 코드(D001 …), 평가 종류, 기준, 대상, 대상 설명, 
 - 2차 평가 표본: 결정적이고 모든 기준을 포함한다. 일치율과 kappa 값(손으로 계산한 값과 같음).
 - 평가 자료: PDF와 렌더된 `.tex`만 복사한다.
 
-## 9. 확인이 필요한 것
+## 9. 초안의 질문과 답 (2026-11-30)
 
-| | 질문 | 지금 초안 |
+| | 질문 | 답 |
 |---|---|---|
-| Q1 | component의 `depends_on` 간선(CMP-DEP)은 11-27 결정대로 "인용하거나 **사용**하는가"를 볼까? `must_reuse`와 맞춰 인용만 볼까? | 인용 또는 사용 (sample_006처럼 내용 재사용도 충족) |
-| Q2 | R3: required point가 다른 섹션에 있어도 pass로 볼까? | pass, 위치 기록 |
-| Q3 | 2차 평가 비율과 최소 개수, 그리고 2차 평가자 | 기준별 20%, 최소 10개. 평가자는 미정 |
-| Q4 | 문서 품질의 CALC-NUM을 문서당 1개 판정으로 할까, 계산마다 판정할까? 계산 recall을 재려면 표본 블록의 모든 계산을 사람이 표시하는 과제가 따로 필요하다 (G4·G5). | 문서당 1개, 사유에 틀린 계산을 모두 적음 |
-| Q5 | DEP-CONS는 값·의미·가정·범위를 모두 볼까? | 모두 (계획 §3 표 그대로) |
-| Q6 | 길이를 사람 평가에서 빼도 될까? | 뺌 (자동 측정) |
-| Q7 | 확정 시 이름(`av_rubric_v1`)과, run 기록의 `rubric_version` 기본값을 언제 바꿀지 | 확정할 때 함께 바꿈 |
+| Q1 | component `depends_on`(CMP-DEP)은 인용 또는 사용? | 인용만 본다 |
+| Q2 | required point가 다른 섹션에 있어도 pass? | pass, 위치를 사유에 적는다 |
+| Q3 | 2차 평가 비율과 최소 개수 | 기준별 20%, 최소 10개 (초안 그대로) |
+| Q4 | CALC-NUM 단위 | 문서당 한 번 |
+| Q5 | DEP-CONS 범위 | 값·의미·가정·범위 모두 |
+| Q6 | 길이를 사람 평가에서 빼는가? | 뺀다 |
+| Q7 | 확정 이름과 run 기록 | `av_rubric_v1`, run 기록 기본값도 함께 바꿈 |
+
+남은 것:
+- **2차 평가자를 누가 맡을지**는 정해지지 않았다.
+- 계산 recall(추출이 놓친 계산)은 문서당 CALC-NUM 판정의 사유로는 셀 수 없다. 측정하려면 표본 블록의 모든 계산을 표시하는 과제가 따로 필요하다. G4·G5에서 정한다.
 
 ## 10. 다음
 
-- §9에 답을 받으면 rubric을 v1로 확정한다.
-- G3 분할은 사용자 결정이 필요하다: 이미 본 샘플을 어떻게 처리할지, 분할 비율, graph 구조 구간을 어떻게 정의할지.
+- G3 분할에는 사용자 결정이 필요하다: 이미 본 샘플을 어떻게 처리할지, 분할 비율, graph 구조 구간을 어떻게 정의할지.
 - G4: 설정을 고정하고 새 run을 모은 뒤 과제를 내보낸다.

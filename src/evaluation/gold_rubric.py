@@ -16,9 +16,14 @@ User decisions in force (2026-11-30):
 - labeling in Excel; one primary rater (the user) plus a second rater on a
   subset.
 
-``RUBRIC_FINALIZED`` stays False until the user signs the draft off; every
-label row carries ``RUBRIC_VERSION`` so a label can always be traced to the
-rule set it was made under.
+Finalized as v1 on 2026-11-30 with the user's answers to the draft's
+questions: ``depends_on`` edges are judged on citation only (CMP-DEP);
+a required point met in another section passes, with its location noted
+(R3); CALC-NUM is one verdict per document; DEP-CONS covers value, meaning,
+assumptions and scope; length is not human-judged; second rater: 20% of
+each criterion's tasks, at least 10. Every label row carries
+``RUBRIC_VERSION`` so a label can always be traced to the rule set it was
+made under; a later rule change needs a new version.
 """
 
 from __future__ import annotations
@@ -30,8 +35,8 @@ from pydantic import BaseModel
 
 from src.dataset.schemas import ConstraintType, DependencyRelation
 
-RUBRIC_VERSION = "av_rubric_v0.1_draft_2026-11-30"
-RUBRIC_FINALIZED = False
+RUBRIC_VERSION = "av_rubric_v1"
+RUBRIC_FINALIZED = True
 
 
 class CriterionUnit(str, Enum):
@@ -65,7 +70,7 @@ JUDGING_RULES: Dict[str, str] = {
     "R0": "빈칸은 '평가하지 않음'이다. PASS로 세지 않는다. fail·unknown에는 사유를, fail에는 근거 위치(파일·줄 또는 섹션·블록)를 적는다.",
     "R1": "섹션 단위 인용 인정: component가 있는 섹션을 \\Cref{sec:...}로 인용하면 그 component를 인용한 것으로 본다.",
     "R2": "인접 결과식 label 인정: label이 없는 결과 박스는 그 결과를 뒷받침하는 바로 옆 수식의 label을 인용하면 박스를 인용한 것으로 본다.",
-    "R3": "required_point는 해당 섹션에 없더라도 문서의 다른 곳에서 충족되면 pass로 보고, 실제 위치를 사유에 적는다. (확인 필요 Q2)",
+    "R3": "required_point는 해당 섹션에 없더라도 문서의 다른 곳에서 충족되면 pass로 보고, 실제 위치를 사유에 적는다.",
     "R4": "용어: 대소문자·단복수 변주, 부가 설명으로 병기한 동의어는 위반이 아니다. 정해진 용어를 다른 말로 대체하면 위반이다.",
     "R5": "표기: 같은 대상을 다른 기호로 바꿔 쓰면 위반이다. 별개의 예제가 그 표기를 쓰지 않는 것은 위반이 아니다.",
     "R6": "계산: 평가자가 직접 다시 계산한다. fail이면 사유에 본문 값과 다시 계산한 값을 함께 적는다. 값이 맞고 표기만 깨졌으면 형식(FMT) 항목에서 판정한다.",
@@ -88,7 +93,7 @@ _CRITERIA_LIST: List[Criterion] = [
     _c("CMP-PRESENT", "구조", "필수 component", "이 component가 지정된 위치에 실제로 있는가?"),
     # reference
     _c("CMP-REF", "참조", "component 인용", "reference_required인 이 component를 다른 곳에서 LaTeX 참조 명령으로 인용하는가?", ("R1", "R2")),
-    _c("CMP-DEP", "참조", "component 의존", "의존하는 component가 원래 component를 인용하거나 사용하는가? (확인 필요 Q1)", ("R1", "R2")),
+    _c("CMP-DEP", "참조", "component 의존", "의존하는 component가 원래 component를 LaTeX 참조 명령으로 인용하는가? 내용만 다시 쓰고 인용하지 않으면 fail이다.", ("R1", "R2")),
     _c("DEP-REF", "참조", "must_reference", "target 섹션이 source 섹션(또는 그 안의 정의·결과)을 LaTeX 참조 명령으로 인용하는가?", ("R1", "R2"), verifier="must_reference"),
     _c("DEP-ORDER", "참조", "must_precede", "source 섹션이 target 섹션보다 앞에 배치되어 있는가?", (), verifier="must_precede"),
     # consistency

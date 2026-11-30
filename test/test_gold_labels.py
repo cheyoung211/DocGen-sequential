@@ -131,6 +131,18 @@ class RubricRegistryTest(unittest.TestCase):
         for criterion_id in DEPENDENCY_CRITERION.values():
             self.assertTrue(criterion_id is None or criterion_id in CRITERIA)
 
+    def test_v1_is_final_and_run_records_default_to_it(self) -> None:
+        from src.evaluation.gold_rubric import RUBRIC_FINALIZED
+        from src.evaluation.schemas import AdditionalVerifierRunMetadata
+
+        self.assertEqual(RUBRIC_VERSION, "av_rubric_v1")
+        self.assertTrue(RUBRIC_FINALIZED)
+        metadata = AdditionalVerifierRunMetadata()
+        self.assertEqual((metadata.rubric_version, metadata.rubric_finalized), (RUBRIC_VERSION, RUBRIC_FINALIZED))
+        # Q1: component dependencies are judged on citation only
+        self.assertIn("인용하지 않으면 fail", CRITERIA["CMP-DEP"].question)
+        self.assertNotIn("사용하는가", CRITERIA["CMP-DEP"].question)
+
     def test_the_rubric_document_lists_exactly_the_coded_criteria(self) -> None:
         text = DOC.read_text(encoding="utf-8")
         documented = set(re.findall(r"^\| `([A-Z]+(?:-[A-Z]+)*)` \|", text, flags=re.MULTILINE))

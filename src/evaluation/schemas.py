@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from src.evaluation.gold_rubric import RUBRIC_FINALIZED, RUBRIC_VERSION
+
 
 class Stage(str, Enum):
     """The pipeline stages a VerificationEvent can originate from.
@@ -274,13 +276,11 @@ class AdditionalVerifierRunMetadata(BaseModel):
     (``TextAgent(enabled_validators={...})``), so the static default would
     misreport exactly the runs these fields exist to describe.
 
-    ``rubric_version`` defaults to the Gold Labeling page's own last-edited
-    date as of this writing, not ``None`` -- a concrete, currently-true
-    identifier for which human-judgment draft is in effect, distinct from
-    "no rubric exists." ``rubric_finalized`` makes the draft-vs-final
-    state a checkable fact instead of something only encoded by convention
-    in the version string: it stays ``False`` until Stage 5 (G1) assigns a
-    real versioning scheme.
+    ``rubric_version`` / ``rubric_finalized`` default to the human
+    evaluation rubric in force (``src/evaluation/gold_rubric.py``; G1
+    finalized it as ``av_rubric_v1`` on 2026-11-30 -- runs recorded before
+    that carry ``gold_labeling_draft_2026-10-26`` / ``False``). Taken from
+    that module's constants so the two can never drift apart.
     """
 
     markdown_emphasis_enabled: bool = False
@@ -331,8 +331,8 @@ class AdditionalVerifierRunMetadata(BaseModel):
     text_agent_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)
     planner_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)
     assembler_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)
-    rubric_version: Optional[str] = "gold_labeling_draft_2026-10-26"
-    rubric_finalized: bool = False
+    rubric_version: Optional[str] = RUBRIC_VERSION
+    rubric_finalized: bool = RUBRIC_FINALIZED
 
 
 class RunResult(BaseModel):
