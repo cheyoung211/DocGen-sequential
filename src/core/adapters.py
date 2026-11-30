@@ -307,6 +307,7 @@ _GATE_KEY_BY_CODE: Dict[str, str] = {
     "figure_asset_mismatch": "figure_content",
     "figure_forbidden_content": "figure_content",
     "markdown_emphasis": "markdown_emphasis",
+    "markdown_structure": "markdown_structure",
     "math_claim": "math_claim",
 }
 
@@ -327,6 +328,7 @@ _APPLICABLE_KINDS_BY_CODE: Dict[str, frozenset] = {
 # EQUATION) rather than an inclusion list -- text_agent.py:1117-1124.
 _EXCLUDED_KINDS_BY_CODE: Dict[str, frozenset] = {
     "bare_math_notation": frozenset({LayoutBlockKind.EQUATION}),
+    "markdown_structure": frozenset({LayoutBlockKind.EQUATION}),
 }
 
 

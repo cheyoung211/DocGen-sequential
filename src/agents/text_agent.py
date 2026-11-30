@@ -13,9 +13,12 @@ from pydantic import ValidationError
 from scripts.llm_client import LLMClient
 from src.agents.latex_assembler import (
     ENVIRONMENT_TOKEN,
+    MARKDOWN_STRUCTURE_MAX_RETRIES,
+    describe_markdown_structure,
     equation_body_problem,
     convert_markdown_emphasis,
     find_markdown_emphasis_matches,
+    find_literal_markdown_structure,
     is_markdown_table,
     persist_markdown_emphasis_pass,
     validate_fragment_environments,
@@ -123,6 +126,10 @@ DEFAULT_ENABLED_VALIDATORS: Dict[str, bool] = {
     "table_shape": True,
     "equation_shape": True,
     "markdown_emphasis": True,
+    # Markdown list lines / pipe-table rows / '#' headings in content
+    # (2026-11-30). Sends a block back at most MARKDOWN_STRUCTURE_MAX_RETRIES
+    # times, then keeps it as written -- see _run_generation_loop.
+    "markdown_structure": True,
     # Revision "Additional verifiers" Fix B / B4: gates the pure
     # declaration/anchor consistency check in _validate_one_block. The
     # render step itself (substituting [[calc:...]] placeholders) is a
@@ -352,6 +359,16 @@ REMEDIATION_HINTS: Dict[str, str] = {
         "(unterminated marker, or overlapping with a different marker), rewrite "
         "that part in plain prose plus \\textbf{...} instead of using '**'/'__' "
         "at all."
+    ),
+    "markdown_structure": (
+        "This content is compiled as LaTeX, so Markdown structure prints as literal "
+        "text. Rewrite every flagged line in LaTeX, keeping its wording: a run of "
+        "'- '/'* ' lines -> \\begin{itemize} \\item ... \\item ... \\end{itemize}; a run of "
+        "'1. '/'1) ' lines -> \\begin{enumerate} \\item ... \\end{enumerate} (no optional "
+        "arguments, no manual numbers); a '#' heading -> an ordinary sentence or a "
+        "\\textbf{...} lead-in; '| a | b |' rows -> a tabularx fragment in a table block, "
+        "otherwise prose or an itemize list. Do not start any line of prose with '-', "
+        "'*', '+', '#', '|' or 'N.'."
     ),
     "math_claim": (
         "Fix the block's `math_claims` declaration or its placeholders, never by typing "
@@ -1523,9 +1540,22 @@ class TextAgent:
         # blocks the writer produced in THIS call (not pre-seeded from disk):
         # the ones the calculation extractor has to read
         fresh_ids: set = set()
+        # block id -> how many times markdown_structure has sent it back in
+        # this call. A block is re-sent for it at most
+        # MARKDOWN_STRUCTURE_MAX_RETRIES times; the generation after that is
+        # kept as written even if it still has Markdown (user decision
+        # 2026-11-30). On the loop's last attempt every pending block is
+        # kept the same way, so this check alone never fails a section.
+        markdown_rejections: Dict[str, int] = {}
 
         for attempt in range(1, max_attempts + 1):
             pending_layout_blocks = [block for block in layout_blocks if block.id in pending_ids]
+            markdown_kept = {
+                block.id: markdown_rejections.get(block.id, 0)
+                for block in pending_layout_blocks
+                if attempt == max_attempts
+                or markdown_rejections.get(block.id, 0) >= MARKDOWN_STRUCTURE_MAX_RETRIES
+            }
             # Reset every iteration -- if self.llm.generate() itself raises
             # below, this must read None for THIS attempt, never silently
             # carry over a previous attempt's response (Revision
@@ -1550,6 +1580,7 @@ class TextAgent:
                 new_blocks = self._validate_blocks_against_layout(
                     data.get("content_blocks"), pending_layout_blocks, sections_dir, node_id,
                     drop_unrenderable_claims=allow_claim_drop and attempt == max_attempts,
+                    markdown_structure_kept=markdown_kept,
                 )
                 used_tools.extend(self._execute_tools(data.get("tool_requests", [])))
                 for block in new_blocks:
@@ -1560,6 +1591,13 @@ class TextAgent:
             except SemanticBlockErrors as exc:
                 failing_ids = {error.block_id for error in exc.errors}
                 block_errors = {error.block_id: error for error in exc.errors}
+                # Count a markdown_structure rejection only when it is the
+                # error the retry prompt shows for the block (one error per
+                # block, the last one wins), so a block's two retries are
+                # never spent without the writer being told about Markdown.
+                for shown_id, shown_error in block_errors.items():
+                    if shown_error.code == "markdown_structure":
+                        markdown_rejections[shown_id] = markdown_rejections.get(shown_id, 0) + 1
                 for block in exc.blocks:
                     if block.block_id not in failing_ids:
                         accepted[block.block_id] = block
@@ -2084,8 +2122,15 @@ rather than guessing its content):
         sections_dir: Path,
         node_id: str,
         drop_unrenderable_claims: bool = False,
+        markdown_structure_kept: Optional[Dict[str, int]] = None,
     ) -> List[ContentBlock]:
         """Validate one attempt's blocks against the requested layout blocks.
+
+        ``markdown_structure_kept`` (block id -> times already sent back for
+        it): a listed block's ``markdown_structure`` error is dropped and the
+        block is kept as written, with the remaining findings recorded in
+        ``metadata["markdown_structure_kept"]``. Its other errors still fail
+        it. See ``_run_generation_loop`` for when a block is listed.
 
         ``drop_unrenderable_claims`` (the last attempt of a first draft --
         user decision 2026-11-26 after the real pilot, where 4 of 16 runs
@@ -2249,6 +2294,23 @@ rather than guessing its content):
         errors: List[SemanticBlockError] = []
         for content_block, layout_block in zip(blocks, layout_blocks):
             block_errors = self._validate_one_block(content_block, layout_block)
+            if markdown_structure_kept and layout_block.id in markdown_structure_kept:
+                if any(e.code == "markdown_structure" for e in block_errors):
+                    # Out of retries for this check: keep the block as
+                    # written and record what is left (user decision
+                    # 2026-11-30). Its other errors are not excused.
+                    block_errors = [e for e in block_errors if e.code != "markdown_structure"]
+                    findings = find_literal_markdown_structure(content_block.content, layout_block.kind.value)
+                    content_block.metadata = {
+                        **content_block.metadata,
+                        "markdown_structure_kept": {
+                            "rejections": markdown_structure_kept[layout_block.id],
+                            "findings": [
+                                {"line_number": f.line_number, "kind": f.kind, "line": f.line}
+                                for f in findings
+                            ],
+                        },
+                    }
             render_error = render_errors.get(layout_block.id)
             if render_error is not None:
                 # The unrendered block trivially fails the pure anchor
@@ -2343,6 +2405,25 @@ rather than guessing its content):
                         block_id,
                         f"Block '{block_id}' still contains Markdown emphasis syntax that must "
                         "not reach this check unconverted: " + "; ".join(descriptions),
+                    )
+                )
+
+        # Markdown list lines / pipe-table rows / headings that would print
+        # literally (read-only, like the emphasis check). EQUATION blocks,
+        # and the Markdown the composer converts itself (a plain list block,
+        # a table block's leading pipe table), are not counted -- see
+        # find_literal_markdown_structure. Waived per block by
+        # _validate_blocks_against_layout once the block has been sent back
+        # MARKDOWN_STRUCTURE_MAX_RETRIES times.
+        if self.enabled_validators.get("markdown_structure", True):
+            findings = find_literal_markdown_structure(content_block.content, layout_block.kind.value)
+            if findings:
+                errors.append(
+                    SemanticBlockError(
+                        "markdown_structure",
+                        block_id,
+                        f"Block '{block_id}' contains Markdown structure, which prints as literal "
+                        "text in the PDF: " + describe_markdown_structure(findings),
                     )
                 )
 

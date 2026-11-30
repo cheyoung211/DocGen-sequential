@@ -323,6 +323,10 @@ class AdditionalVerifierRunMetadata(BaseModel):
     #: blocks.json files by run_full_pipeline._word_budget_report; None when
     #: the request had no target_length
     word_budget_report: Optional[Dict[str, Any]] = None
+    #: markdown_structure check: blocks sent back for Markdown, blocks kept
+    #: with Markdown after running out of retries, and final blocks that
+    #: still contain Markdown (run_full_pipeline._markdown_structure_report)
+    markdown_structure_report: Optional[Dict[str, Any]] = None
     planner_prompt_hash: Optional[str] = None
     text_agent_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)
     planner_enabled_validators_snapshot: Dict[str, bool] = Field(default_factory=dict)

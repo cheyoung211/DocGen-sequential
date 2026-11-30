@@ -1315,6 +1315,114 @@ def validate_latex_table_columns(content: str, block_id: Optional[str]) -> None:
                 )
 
 
+# --- Markdown structure (2026-11-30) -----------------------------------------
+# Block content is compiled as LaTeX, so a Markdown list line ("- item",
+# "1. step"), a pipe-table row ("| a | b |") or a heading ("## Title") prints
+# literally: LaTeX joins the lines into one paragraph with the hyphens,
+# numbers, pipes and hashes showing. The writer prompt asks for LaTeX only,
+# but the prompt alone left Markdown list lines in 5/16 pilot documents, so
+# TextAgent also checks for it (``markdown_structure``) and sends the block
+# back. Unlike emphasis there is no conversion: after
+# ``MARKDOWN_STRUCTURE_MAX_RETRIES`` rejections the block is kept as written
+# and the kept findings are recorded (user decision 2026-11-30).
+#
+# Only the start of a line is checked, and only when that position is prose:
+# not inside math (the ``_literal_or_math_mask`` regions) and not inside a
+# table or verbatim environment, where '|', '-' and '#' have other meanings.
+MARKDOWN_STRUCTURE_MAX_RETRIES = 2
+_MARKDOWN_LIST_ITEM = re.compile(r"(?:[-*+\u2022]|\d{1,3}[.)])[ \t]+\S")
+_MARKDOWN_PIPE_ROW = re.compile(r"\|.*\|[ \t]*$")
+_MARKDOWN_HEADING = re.compile(r"#{1,6}[ \t]+\S")
+_STRUCTURE_SKIP_ENVIRONMENTS = re.compile(
+    r"\\begin\s*\{(?P<name>tabularx|tabular\*?|longtable|array|verbatim\*?|lstlisting|minted)\}"
+)
+
+
+@dataclass
+class MarkdownStructureFinding:
+    line_number: int
+    kind: str  # "list_item" | "pipe_table_row" | "heading"
+    line: str
+
+
+def _structure_skip_mask(text: str) -> List[bool]:
+    mask = _literal_or_math_mask(text)
+    for match in _STRUCTURE_SKIP_ENVIRONMENTS.finditer(text):
+        end_token = f"\\end{{{match.group('name')}}}"
+        close = text.find(end_token, match.end())
+        end = (close + len(end_token)) if close != -1 else len(text)
+        for i in range(match.start(), end):
+            mask[i] = True
+    return mask
+
+
+def find_markdown_structure(text: str) -> List[MarkdownStructureFinding]:
+    """Every line of ``text`` that starts with a Markdown list marker, is a
+    pipe-table row, or is a ``#`` heading, outside math/table/verbatim.
+
+    A list marker needs whitespace after it, so "-3 degrees", "3.5 percent"
+    and "2023." are not list items; a letter label such as "(a)" is ordinary
+    prose and is not flagged. A line starting with ``%`` is a LaTeX comment.
+    """
+    text = text.replace("\r\n", "\n")
+    mask = _structure_skip_mask(text)
+    findings: List[MarkdownStructureFinding] = []
+    offset = 0
+    for line_number, line in enumerate(text.split("\n"), start=1):
+        stripped = line.lstrip(" \t")
+        start = offset + (len(line) - len(stripped))
+        offset += len(line) + 1
+        if not stripped or stripped.startswith("%") or mask[start]:
+            continue
+        if _MARKDOWN_PIPE_ROW.match(stripped) and stripped.startswith("|"):
+            kind = "pipe_table_row"
+        elif _MARKDOWN_HEADING.match(stripped):
+            kind = "heading"
+        elif _MARKDOWN_LIST_ITEM.match(stripped):
+            kind = "list_item"
+        else:
+            continue
+        findings.append(MarkdownStructureFinding(line_number=line_number, kind=kind, line=stripped))
+    return findings
+
+
+def find_literal_markdown_structure(text: str, block_kind: str) -> List[MarkdownStructureFinding]:
+    """The ``find_markdown_structure`` lines that would reach the PDF as
+    literal text in a block of ``block_kind`` (a LayoutBlockKind /
+    SemanticBlockType value; the shared values are the same strings).
+
+    The composer converts two things itself, so those lines are not counted:
+    - a ``list`` block with no LaTeX environment: ``_render_list`` turns
+      every line into an ``\\item``;
+    - in a ``table``/``notation_table``/``comparison`` block, a leading
+      Markdown table (``is_markdown_table``): it becomes a ``tabularx``.
+      Anything after it is still printed as prose, so it is checked.
+    An ``equation`` block's content is a math body and is never checked.
+    """
+    if block_kind == "equation":
+        return []
+    if block_kind == "list" and not ENVIRONMENT_TOKEN.search(text):
+        return []
+    findings = find_markdown_structure(text)
+    if block_kind in ("table", "notation_table", "comparison") and findings:
+        lines = text.replace("\r\n", "\n").split("\n")
+        first = next((i for i, line in enumerate(lines) if line.strip()), 0)
+        if is_markdown_table("\n".join(lines[first:])):
+            table_lines, _ = _split_leading_markdown_table("\n".join(lines[first:]))
+            converted = range(first + 1, first + 1 + len(table_lines))
+            findings = [f for f in findings if f.line_number not in converted]
+    return findings
+
+
+def describe_markdown_structure(findings: Sequence[MarkdownStructureFinding], limit: int = 6) -> str:
+    labels = {"list_item": "Markdown list item", "pipe_table_row": "Markdown pipe-table row",
+              "heading": "Markdown heading"}
+    parts = [f"line {f.line_number}: {f.line[:90]!r} ({labels[f.kind]})" for f in findings[:limit]]
+    if len(findings) > limit:
+        parts.append(f"... and {len(findings) - limit} more line(s)")
+    return "; ".join(parts)
+
+
 VALID_WIDTH = re.compile(r"(?:0?\.\d+|1(?:\.0+)?)\\(?:textwidth|linewidth|columnwidth)")
 
 # --- Pre-compile validation constants ---

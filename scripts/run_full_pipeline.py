@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import time
 import sys
@@ -30,7 +31,7 @@ from src.agents.planner import (
 )
 from src.agents.text_agent import DEFAULT_ENABLED_VALIDATORS, SYSTEM_PROMPT, TextAgent
 from src.agents.image_agent import ImageAgent
-from src.agents.latex_assembler import DEFAULT_ENABLED_ASSEMBLER_VALIDATORS, LatexAssembler
+from src.agents.latex_assembler import DEFAULT_ENABLED_ASSEMBLER_VALIDATORS, LatexAssembler, find_literal_markdown_structure
 from src.agents.latex_compiler import LatexCompiler
 from src.core.controller_mode import ControllerModeRunner
 from src.core.dependency_mapping import build_dependency_mapping_report
@@ -219,6 +220,53 @@ def _word_budget_report(project_dir: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _markdown_structure_report(project_dir: Path) -> Optional[Dict[str, Any]]:
+    """How the ``markdown_structure`` check went in this run, for
+    ``AdditionalVerifierRunMetadata.markdown_structure_report``.
+
+    Read from files the run already wrote: ``rejections`` counts the
+    ``[block:markdown_structure]`` errors in every ``*.failed_attempt_*.json``
+    (each one sent a block back); ``kept_blocks`` lists the final blocks that
+    ran out of retries and were kept with Markdown
+    (``metadata.markdown_structure_kept``); ``final_blocks_with_markdown``
+    re-scans every final ``<id>.blocks.json`` with the same detector
+    (``find_literal_markdown_structure``), so it
+    also counts Markdown that got past a disabled check. Never raises.
+    """
+    try:
+        sections_dir = project_dir / "sections"
+        if not sections_dir.is_dir():
+            return None
+        rejections = 0
+        for path in sections_dir.glob("*.failed_attempt_*.json"):
+            message = json.loads(path.read_text(encoding="utf-8")).get("error_message") or ""
+            rejections += len(re.findall(r"\[[^\[\]:]+:markdown_structure\]", message))
+        kept: List[Dict[str, Any]] = []
+        with_markdown = 0
+        for path in sorted(sections_dir.glob("*.blocks.json")):
+            if path.name.count(".") != 2:  # skip pre_repair_N snapshots
+                continue
+            for block in json.loads(path.read_text(encoding="utf-8")).get("blocks") or []:
+                if find_literal_markdown_structure(block.get("content") or "", block.get("type") or ""):
+                    with_markdown += 1
+                record = (block.get("metadata") or {}).get("markdown_structure_kept")
+                if record:
+                    kept.append({
+                        "section_id": path.name.split(".")[0],
+                        "block_id": block.get("block_id"),
+                        "rejections": record.get("rejections"),
+                        "lines": len(record.get("findings") or []),
+                    })
+        return {
+            "rejections": rejections,
+            "kept_blocks": kept,
+            "final_blocks_with_markdown": with_markdown,
+        }
+    except Exception as exc:  # noqa: BLE001 -- reporting only
+        print(f"[Pipeline] Warning: markdown structure report failed: {exc}")
+        return None
+
+
 def _build_run_result(
     *,
     request_id: str,
@@ -302,6 +350,7 @@ def _build_run_result(
             controller_policy=controller_policy,
             controller_episodes=controller_episodes,
             word_budget_report=_word_budget_report(project_dir),
+            markdown_structure_report=_markdown_structure_report(project_dir),
             planner_prompt_hash=_planner_prompt_hash(),
             text_agent_enabled_validators_snapshot=dict(text_agent_enabled_validators or {}),
             planner_enabled_validators_snapshot=dict(planner_enabled_validators or {}),
