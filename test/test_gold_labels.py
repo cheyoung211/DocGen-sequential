@@ -39,6 +39,7 @@ from src.evaluation.gold_labels import (
     compare,
     coverage_summary,
     export_annotator_materials,
+    export_repair_snapshots,
     read_label_workbook,
     read_task_key,
     select_second_rater_tasks,
@@ -361,6 +362,20 @@ class MaterialsExportTest(unittest.TestCase):
             dest = export_annotator_materials(run, Path(tmp) / "D001")
             copied = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
         self.assertEqual(copied, ["main.pdf", "main.tex", "sections/sec_a.tex"])
+
+    def test_repair_snapshots_copy_only_draft_tex(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _fake_run(tmp)
+            for name in ("sec_a.tex", "sec_a.draft.tex", "sec_a.pre_repair_1.draft.tex",
+                         "sec_a.pre_repair_1.blocks.json", "sec_a.blocks.json"):
+                (run / "sections" / name).write_text("x")
+            names = export_repair_snapshots(run, Path(tmp) / "snap" / "D001")
+            copied = sorted(p.name for p in (Path(tmp) / "snap" / "D001").iterdir())
+            empty = export_repair_snapshots(Path(tmp) / "nothing", Path(tmp) / "snap" / "D002")
+            self.assertFalse((Path(tmp) / "snap" / "D002").exists())
+        self.assertEqual(names, ["sec_a.draft.tex", "sec_a.pre_repair_1.draft.tex"])
+        self.assertEqual(copied, names)
+        self.assertEqual(empty, [])
 
 
 if __name__ == "__main__":

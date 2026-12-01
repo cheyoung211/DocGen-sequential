@@ -455,6 +455,21 @@ def export_annotator_materials(run_dir: Path, dest: Path) -> Path:
     return dest
 
 
+def export_repair_snapshots(run_dir: Path, dest: Path) -> List[str]:
+    """For REPAIR-DMG only, handed over AFTER the blind labels: the rendered
+    pre-verification drafts (``<id>.draft.tex``) and pre-repair snapshots
+    (``<id>.pre_repair_N.draft.tex``). Only ``.tex`` -- the ``.json``
+    snapshots carry verifier declarations and stay behind. Returns the
+    copied file names (empty, and no folder, when the run kept none)."""
+    sections = run_dir / "sections"
+    names = sorted(p.name for p in sections.glob("*.draft.tex")) if sections.is_dir() else []
+    if names:
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            shutil.copy2(sections / name, dest / name)
+    return names
+
+
 # ---------------------------------------------------------------------------
 # Excel workbook
 # ---------------------------------------------------------------------------
