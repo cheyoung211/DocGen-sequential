@@ -46,6 +46,7 @@ from src.core.math_declarations import (
     format_rendered_number,
     drop_declarations,
     expression_claim_from_refs,
+    numeric_context_problem,
     patch_claim,
     persist_math_declaration_pass,
     rewrite_claim_result,
@@ -1255,6 +1256,10 @@ class TextAgent:
           out of scope (``sign_in_words``);
         - the re-reader answers null (not a calculation of tagged numbers) ->
           the claim is dropped as out of scope (``not_a_calculation``);
+        - the numbers it uses sit in symbolic text (a math variable among
+          them), in different paragraphs, or far apart -> out of scope
+          (``symbolic_context``), checked before any value comparison --
+          in the first real pilot two agreeing readings rewrote such text;
         - it gives the value the failing claim recomputes to, not the shown
           one -> two independent readings agree that the text's arithmetic is
           wrong; ONLY the result number is rewritten to that value, at the
@@ -1339,6 +1344,15 @@ class TextAgent:
             out_of_scope: Optional[str] = None
             if recheck is None:
                 outcome, detail = "not_a_calculation", "the independent re-read says the number is not computed from tagged numbers"
+                out_of_scope = detail
+                new_claims = others
+            elif numeric_context_problem(block.content, recheck) is not None:
+                # 2026-12-02 dev pilot: both readings agreed on "1 - 1 = 0" for
+                # the numerators of \frac{1}{n} - \frac{1}{n+1} and on f(0) = 0;
+                # symbolic text is outside the numeric checker -- never fixed,
+                # never a PASS
+                outcome = "symbolic_context"
+                detail = f"{recheck.operation}: {numeric_context_problem(block.content, recheck)}"
                 out_of_scope = detail
                 new_claims = others
             else:

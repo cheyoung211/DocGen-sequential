@@ -261,7 +261,7 @@ class MathVerificationSummary(BaseModel):
     out_of_scope: List[OutOfScopeItem] = Field(default_factory=list)
     #: outcome -> count of the independent rechecks of failing claims
     #: (``misread``, ``text_error_fixed``, ``not_a_calculation``,
-    #: ``sign_in_words``; a ``disagreement`` leaves no trace on the block and
+    #: ``sign_in_words``, ``symbolic_context``; a ``disagreement`` leaves no trace on the block and
     #: is visible as the FAIL that stays)
     claim_recheck_outcomes: Dict[str, int] = Field(default_factory=dict)
     declaration_conflicts: Dict[str, str] = Field(default_factory=dict)

@@ -20,6 +20,7 @@ from src.common.schemas import DeclaredCalculation, MathAnchor
 from src.core.math_declarations import (
     expression_claim_from_refs,
     number_candidates,
+    numeric_context_problem,
     rewrite_claim_result,
     shows_value,
     verify_declared_anchors,
@@ -118,6 +119,54 @@ class ExpressionClaimTest(unittest.TestCase):
             expression_claim_from_refs(text, number_candidates(text), f"{_ref(text, '0.40')} * {_ref(text, '1000')}",
                                        _ref(text, "400"), "c1")
         self.assertIn("written '0.40'", str(ctx.exception))
+
+
+class NumericContextTest(unittest.TestCase):
+    """Contexts from the first real recheck pilot (2026-12-02, dev items):
+    two agreeing readings rewrote the first and the last text; the others are
+    real numeric calculations and must stay checkable."""
+
+    CASES = [
+        # (text, expression with {a}.. for literals, operand literals (literal, occurrence), result, symbolic?)
+        (r"examine $|x_n - y_n| = \left| \frac{1}{n} - \frac{1}{n+1} \right| = \frac{1}{n(n+1)}$. As",
+         "{a} - {b}", [("1", 0), ("1", 1)], ("1", 3), True),
+        (r"converging to $x=0$, which is not a root ($f(0) = -4$). This", "{a} - 4", [("0", 0)], ("-4", 0), True),
+        (r"$\frac{1}{R_p} = \frac{1}{20} + \frac{1}{30} = \frac{5}{60}$  Thus, $R_p = 12$ ohms.",
+         "1 / (1 / {a} + 1 / {b})", [("20", 0), ("30", 0)], ("12", 0), False),
+        (r"The currents are $I_2 = \frac{V_p}{R_2} = \frac{54.55}{20} \approx 2.727$ amperes",
+         "{a} / {b}", [("54.55", 0), ("20", 0)], ("2.727", 0), False),
+        (r"We calculate the midpoint $c_1 = \frac{1 + 2}{2} = 1.5$. Evaluating",
+         "({a} + {b}) / {c}", [("1", 0), ("2", 0), ("2", 1)], ("1.5", 0), False),
+        (r"we calculate $f(2) = 2^3 - 2 - 2 = 8 - 4 = 4$. Since",
+         "{a}^{b} - {c} - {d}", [("2", 1), ("3", 0), ("2", 2), ("2", 3)], ("4", 1), False),
+        (r"A voltage of $54.55\,\text{V}$ over $20\,\mathrm{ohm}$ gives $2.7275$ amperes",
+         "{a} / {b}", [("54.55", 0), ("20", 0)], ("2.7275", 0), False),
+        ("Revenue of 500 minus costs of 300 leaves a profit of 200.", "{a} - {b}", [("500", 0), ("300", 0)], ("200", 0), False),
+    ]
+
+    def test_symbolic_text_is_flagged_and_numeric_text_is_not(self) -> None:
+        for text, expression, operands, result, symbolic in self.CASES:
+            with self.subTest(text=text[:50]):
+                refs = {k: _ref(text, *o) for k, o in zip("abcd", operands)}
+                claim = expression_claim_from_refs(
+                    text, number_candidates(text), expression.format(**refs), _ref(text, *result), "c1")
+                problem = numeric_context_problem(text, claim)
+                self.assertEqual(problem is not None, symbolic, problem)
+
+    def test_numbers_far_apart_or_across_paragraphs_are_flagged(self) -> None:
+        text = "We start from 12 and 15.\n\nMuch later the total is 27."
+        claim = expression_claim_from_refs(text, number_candidates(text), "n1 + n2", "n3", "c1")
+        self.assertIn("different paragraphs", numeric_context_problem(text, claim))
+        text = "We start from 12 and 15. " + "Filler words go here. " * 20 + "The total is 27."
+        claim = expression_claim_from_refs(text, number_candidates(text), "n1 + n2", "n3", "c1")
+        self.assertIn("characters apart", numeric_context_problem(text, claim))
+
+    def test_a_single_number_is_not_a_calculation(self) -> None:
+        text = "The value $x = 2$ is used again: 2."
+        for expression in ("n1", "-n1", "(n1)", "+ n1"):
+            with self.subTest(expression=expression), self.assertRaises(ValueError) as ctx:
+                expression_claim_from_refs(text, number_candidates(text), expression, "n2", "c1")
+            self.assertIn("a single number is not a calculation", str(ctx.exception))
 
 
 def _claim(claim_id, operation, operands, result, decimals, result_offset, operand_offsets):

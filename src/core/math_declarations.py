@@ -56,7 +56,7 @@ from src.core.recompute_ops import (
     is_supported_operation,
     operation_arity,
 )
-from src.core.shared_value_registry import NUMERIC_MATCH_TOLERANCE, find_bare_number_tokens
+from src.core.shared_value_registry import NUMERIC_MATCH_TOLERANCE, _math_spans, find_bare_number_tokens
 
 #: ``[[calc:<claim_id>]]`` is the result; ``[[calc:<claim_id>#<i>]]`` is
 #: operand ``i`` (0-based). Square brackets, not braces: ``{{...}}`` collides
@@ -831,6 +831,11 @@ def expression_claim_from_refs(
     index_of = {ref: i for i, ref in enumerate(refs)}
     body = _REF_TOKEN.sub(lambda m: f"x{index_of[m.group(0)]}", expression.replace("^", "**"))
     operation = EXPRESSION_PREFIX + " ".join(body.split())
+    if re.fullmatch(r"[+\-\s(]*x\d+[\s)]*", body.replace("**", "^")):
+        raise ValueError(
+            "a single number is not a calculation: if the number is not computed from other tagged numbers, "
+            "answer {\"expression\": null}"
+        )
     operands = [by_ref[r].value for r in refs]
     value = compute_operation(operation, operands)  # ValueError if malformed / not finite
     for i in range(len(operands)):
@@ -868,6 +873,60 @@ def expression_claim_from_refs(
     if problems:
         raise ValueError("; ".join(problems))
     return claim
+
+
+#: how far apart (characters) the numbers of one rechecked calculation may be
+MAX_CALCULATION_SPAN = 400
+_ENVIRONMENT_DELIMITER = re.compile(r"\\(?:begin|end)\{[^{}]*\}")
+_TEXT_ARGUMENT = re.compile(r"\\(?:text|textrm|textit|textbf|mathrm|operatorname|mbox)\s*\{[^{}]*\}")
+_COMMAND = re.compile(r"\\[A-Za-z]+")
+#: ``R_p = `` / ``x = `` / ``V_{out} \approx `` written right before the result
+_ASSIGNMENT_TARGET = re.compile(r"[A-Za-z](?:_\{[^{}]*\}|_[A-Za-z0-9])?\s*(?:&\s*)?(?:=|\\approx)\s*$")
+
+
+def numeric_context_problem(content: str, claim: DeclaredCalculation) -> Optional[str]:
+    """Why the text around ``claim``'s numbers is not a plain numeric
+    calculation, or ``None``. Seen in the dev pilot (2026-12-02): two
+    independent readings agreed on "1 - 1 = 0" for the numerators of
+    ``\\frac{1}{n} - \\frac{1}{n+1} = \\frac{1}{n(n+1)}`` and the text was
+    rewritten to ``\\frac{0}{n(n+1)}``; ``f(0) = -4`` was rewritten from numbers
+    taken elsewhere. Both had math variables between the numbers.
+
+    The span runs from the first to the last number the claim uses (operands
+    and result). A problem: it crosses a paragraph break, it is longer than
+    ``MAX_CALCULATION_SPAN``, or a math-mode part of it contains a letter
+    that is not a command, a ``\\text{}``-like argument, an environment name,
+    or an assignment target written right before the result (``R_p = 12``)."""
+    rendered = [(a.offset, len(_rendered_text(claim, None))) for a in claim.result_anchors]
+    for index, anchors in enumerate(claim.operand_anchors):
+        if index < len(claim.operands):
+            rendered += [(a.offset, len(_rendered_text(claim, index))) for a in anchors]
+    if not rendered:
+        return "the claim has no position in the text"
+    start = min(offset for offset, _ in rendered)
+    end = max(offset + length for offset, length in rendered)
+    segment = content[start:end]
+    if "\n\n" in segment:
+        return "its numbers are in different paragraphs"
+    if end - start > MAX_CALCULATION_SPAN:
+        return f"its numbers are {end - start} characters apart"
+    result_offset = min(a.offset for a in claim.result_anchors) if claim.result_anchors else None
+    confirmed, unparseable = _math_spans(content)
+    for span_start, span_end in confirmed + unparseable:
+        lo, hi = max(span_start, start), min(span_end, end)
+        if lo >= hi:
+            continue
+        piece = content[lo:hi]
+        if result_offset is not None and lo <= result_offset <= hi:
+            before, after = content[lo:result_offset], content[result_offset:hi]
+            piece = _ASSIGNMENT_TARGET.sub("", before) + after
+        piece = _ENVIRONMENT_DELIMITER.sub(" ", piece)
+        piece = _TEXT_ARGUMENT.sub(" ", piece)
+        piece = _COMMAND.sub(" ", piece)
+        letter = re.search(r"[A-Za-z]", piece)
+        if letter:
+            return f"a math variable ({letter.group(0)!r}) appears among its numbers: a symbolic, not numeric, calculation"
+    return None
 
 
 def shows_value(claim: DeclaredCalculation, value: float) -> bool:
@@ -1019,6 +1078,7 @@ __all__ = [
     "PatchedBlock",
     "drop_declarations",
     "expression_claim_from_refs",
+    "numeric_context_problem",
     "rewrite_claim_result",
     "shows_value",
     "patch_claim",

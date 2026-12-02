@@ -441,6 +441,21 @@ class ExtractModeRuntimeTest(unittest.TestCase):
             self.assertEqual((summary.claims_pass, summary.claims_fail), (3, 0))
             self.assertEqual(summary.claim_recheck_outcomes, {"text_error_fixed": 3})
 
+    def test_agreeing_readings_in_symbolic_text_never_rewrite_it(self) -> None:
+        # the first real pilot (2026-12-02): both readings took the numerators
+        # of 1/n - 1/(n+1) as "1 - 1 = 0" and the text became \frac{0}{n(n+1)}
+        text = r"So $\left| \frac{1}{n} - \frac{1}{n+1} \right| = \frac{1}{n(n+1)}$ tends to zero."
+        refs = [c.ref for c in number_candidates(text) if c.text == "1"]
+        spec = {"operation": "difference", "operands": refs[:2], "result": refs[3]}
+        with tempfile.TemporaryDirectory() as tmp:
+            h, summary = self._run(
+                tmp, [_extraction(_answer("b1", [spec])), json.dumps({"expression": f"{refs[0]} - {refs[1]}"})], text,
+            )
+            self.assertEqual(_saved(tmp)["b1"]["content"], text)
+            self.assertEqual(summary.claim_recheck_outcomes, {"symbolic_context": 1})
+            self.assertEqual([u.kind for u in summary.out_of_scope], ["claim_out_of_scope"])
+            self.assertEqual(summary.unresolved, [])
+
     def test_a_malformed_recheck_is_fed_back_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h, summary = self._run(
