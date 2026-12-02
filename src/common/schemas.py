@@ -30,28 +30,60 @@ from src.dataset.schemas import CrossSectionDependency, RequiredSection, TargetL
 # latex_assembler.FORBIDDEN_LATEX_COMMANDS) is treated as "real"; anything
 # else starting with \n or \t is the escape artifact and gets unescaped, with
 # the trailing letters preserved as the prose that follows.
+#
+# The list therefore has to be *complete* for every package the generated
+# documents load (LaTeX2e kernel, amsmath, amssymb, hyperref, booktabs,
+# tabularx): a real command missing here is silently destroyed. The first
+# list covered only a handful of names, and the G4 frozen run (2026-11-30)
+# lost \tau (341 places), \top, \tilde, \tag, \therefore, \nu, \notin, \neg
+# and \not that way -- "\tau" became a TAB followed by "au", "\notin" a
+# newline followed by "otin" -- in 24 of its 145 compiled documents. The
+# raw model responses carried a correct "\\tau"; the damage was done here.
+# Over-inclusion costs far less: a name only matters when a double-escaped
+# newline/tab is followed by exactly that letter run (a line that starts
+# with the word "u" for \nu), while the prose cases the unescape exists for
+# ("\nThe", "\nFinally", ...) start with a capital and match no command.
 _REAL_LATEX_COMMANDS_BY_LEADING_LETTER = {
     "n": {
-        "nabla", "ne", "neq", "newpage", "newline", "noindent", "nonumber",
-        "notag", "nolimits", "negthinspace", "negmedspace", "negthickspace",
+        # kernel / text mode
+        "newline", "newpage", "noindent", "nobreak", "nolinebreak", "nopagebreak",
+        "normalfont", "normalsize", "nocite", "nameref",
+        # math symbols and operators (kernel, amsmath, amssymb)
+        "nabla", "natural", "ne", "neq", "neg", "ni", "not", "notin", "nu",
+        "nearrow", "nwarrow", "nexists", "nmid", "nparallel", "nsim",
+        "nshortmid", "nshortparallel", "ncong",
+        "nleq", "nleqq", "nleqslant", "ngeq", "ngeqq", "ngeqslant", "nless", "ngtr",
+        "nprec", "npreceq", "nsucc", "nsucceq",
+        "nsubseteq", "nsubseteqq", "nsupseteq", "nsupseteqq",
+        "nleftarrow", "nrightarrow", "nleftrightarrow",
+        "nLeftarrow", "nRightarrow", "nLeftrightarrow",
+        "ntriangleleft", "ntrianglelefteq", "ntriangleright", "ntrianglerighteq",
+        "nvdash", "nvDash", "nVdash", "nVDash",
+        # amsmath spacing / numbering
+        "notag", "nonumber", "nolimits",
+        "negthinspace", "negmedspace", "negthickspace",
     },
     "t": {
-        "times", "theta", "tiny", "today", "toprule", "tabularx", "title",
-        "tableofcontents", "listoftables", "thanks", "thispagestyle",
-        "thesection", "thechapter", "thepage", "thefootnote", "textbf",
-        "textit", "textsc", "textsf", "texttt", "textrm", "textsl", "textup",
-        "textmd", "textnormal", "textcolor", "textwidth", "textheight",
-        "textbackslash", "textasciicircum", "textasciitilde",
-        "textsuperscript", "textemdash", "textendash", "textquotedblleft",
-        "textquotedblright",
-        # "to" (\lim_{n \to \infty}) and "text" (bare \text{...} from amsmath,
-        # e.g. \text{Bias}) were missing here and were observed being mangled
-        # into a literal tab character in generated math-domain content --
-        # both are extremely common in the LaTeX benchmark's math/statistics
-        # items (limits, bias-variance decompositions, etc.), unlike the
-        # already-whitelisted text* variants (textbf, textit, ...), which are
-        # compound commands that happen not to collide with this artifact.
-        "to", "text",
+        # kernel / text mode
+        "text", "textbf", "textit", "textsc", "textsf", "texttt", "textrm",
+        "textsl", "textup", "textmd", "textnormal", "textcolor", "textstyle",
+        "textwidth", "textheight", "textbackslash", "textasciicircum",
+        "textasciitilde", "textsuperscript", "textsubscript", "textemdash",
+        "textendash", "textquotedblleft", "textquotedblright", "textquoteleft",
+        "textquoteright", "textbullet", "textperiodcentered", "textellipsis",
+        "textdegree", "textdagger", "textdollar", "textunderscore", "textbar",
+        "textless", "textgreater", "textregistered", "texttrademark",
+        "textcopyright", "textvisiblespace",
+        "tiny", "today", "title", "thanks", "thispagestyle", "tableofcontents",
+        "the", "thesection", "thesubsection", "thechapter", "thepage",
+        "thefootnote", "thinspace", "tt", "ttfamily",
+        # tables (kernel, booktabs, tabularx)
+        "tabular", "tabularx", "tabcolsep", "toprule",
+        # math symbols, operators and fractions (kernel, amsmath, amssymb)
+        "tau", "theta", "times", "to", "top", "tilde", "therefore", "tan", "tanh",
+        "tfrac", "tbinom", "tag", "triangle", "triangledown", "triangleleft",
+        "trianglelefteq", "triangleright", "trianglerighteq", "triangleq",
+        "thicksim", "thickapprox", "twoheadleftarrow", "twoheadrightarrow",
     },
 }
 _ESCAPE_ARTIFACT_PATTERN = re.compile(r"\\([nt])([A-Za-z]*)")
