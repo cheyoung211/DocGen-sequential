@@ -54,7 +54,7 @@ from src.common.schemas import ContentBlock, DeclaredCalculation
 from src.core.artifact_graph import ArtifactGraphStore
 from src.core.constraint_checks import BasicConstraintChecker
 from src.core.dependency_mapping import CrossSectionObligation
-from src.core.document_text import parse_content_blocks
+from src.core.document_text import parse_content_blocks, section_text
 from src.core.math_claims import MathClaim, MathClaimCoverageReport, math_claim_for_recompute
 from src.core.math_declarations import observed_value
 from src.core.recompute_ops import compute_operation, is_supported_operation
@@ -67,7 +67,7 @@ from src.core.schemas import (
     Evidence,
     UnknownReason,
 )
-from src.core.shared_value_registry import find_bare_number_tokens
+from src.core.shared_value_registry import find_bare_number_tokens, find_symbol_value_occurrences
 
 MATH_CONSTRAINT_PREFIX = "math::"
 _SEPARATOR = "::"
@@ -283,6 +283,12 @@ class SharedValueDeclarationResolver:
             return {}
 
         # Different declared scopes = different objects: leave the symbol out.
+        # A source that declares the symbol but never states a value for it
+        # (2026-12-02: "the sample size n" with no "n = 7") has nothing
+        # numeric to compare either -- out of scope, not an UNKNOWN verdict.
+        stored_source = self._store.latest(obligation.matched_source_section_id) \
+            if obligation.matched_source_section_id else None
+        source_text = section_text(stored_source.content) if stored_source is not None else None
         left_out: Dict[str, str] = {}
         comparable: List[str] = []
         for symbol in shared:
@@ -292,6 +298,11 @@ class SharedValueDeclarationResolver:
                 left_out[symbol] = (
                     f"declared scope differs (source '{next(iter(source_scopes))}' vs. target "
                     f"'{next(iter(target_scopes))}') -- a different object, not compared"
+                )
+            elif source_text is not None and not find_symbol_value_occurrences(source_text, symbol):
+                left_out[symbol] = (
+                    "the source declares the symbol but its text states no value for it -- nothing numeric "
+                    "to compare"
                 )
             else:
                 comparable.append(symbol)

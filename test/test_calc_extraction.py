@@ -466,6 +466,7 @@ class ExtractModeRuntimeTest(unittest.TestCase):
             )
             self.assertIn("previous answer was refused", h.llm.prompts[3])
             self.assertIn("n1 does not change the value", h.llm.prompts[3])
+            self.assertIn('answer {"expression": null}', h.llm.prompts[3].split("previous answer was refused")[1])
             self.assertEqual(_saved(tmp)["b1"]["content"], "The parts 12 + 15 + 8 add up to 35 in total.")
 
     def test_a_fixed_result_flows_into_the_calculation_that_reads_it(self) -> None:

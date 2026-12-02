@@ -1310,7 +1310,10 @@ class TextAgent:
                 raw_response = self.llm.generate(
                     system_prompt=CALC_RECHECK_SYSTEM_PROMPT,
                     user_prompt=base_prompt + (
-                        f"\n\nYour previous answer was refused: {last_error}\nFix that and answer again."
+                        f"\n\nYour previous answer was refused: {last_error}\nFix that and answer again. If "
+                        f"{result_candidate.ref} is not computed from other tagged numbers of this block (for "
+                        "example it is part of a list, a label, or a symbolic formula), answer "
+                        '{"expression": null}.'
                         if last_error else ""
                     ),
                     temperature=0.0,

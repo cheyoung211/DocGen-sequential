@@ -252,5 +252,45 @@ class SharedValueConflictStaysUnresolvedTest(unittest.TestCase):
             self.assertEqual(summary.status, "unresolved")
 
 
+class ValuelessSourceDeclarationTest(unittest.TestCase):
+    """Pilot 3 (2026-12-02): the source declared ``define n`` for "the sample
+    size n" but its text states no value; the check came back UNKNOWN and
+    kept the document unresolved. Nothing numeric to compare -> out of scope,
+    and no constraint is registered (the controller would read an UNKNOWN as
+    open)."""
+
+    def test_a_source_that_states_no_value_is_not_compared(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _Harness(
+                tmp,
+                [
+                    _response(_block("s1", "Let $n$ denote the sample size.", shared_values=[_DEFINE_N])),
+                    _response(_block("t1", "With $n = 10$ we go on.", shared_values=[{"symbol": "n", "role": "use"}])),
+                ],
+                {"src": ["s1"], "tgt": ["t1"]}, {"tgt": ["src"]}, _consistency_report(),
+            )
+            h.draft("src")
+            h.draft("tgt")
+            summary = h.runtime.finalize()
+            self.assertEqual(summary.unresolved, [])
+            self.assertEqual(summary.shared_value_unknown, 0)
+            [item] = [u for u in summary.out_of_scope if u.kind == "shared_value_not_checked"]
+            self.assertIn("states no value", item.detail)
+
+    def test_a_source_that_states_a_value_is_still_compared(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _Harness(
+                tmp,
+                [
+                    _response(_block("s1", "Let $n = 10$ samples.", shared_values=[_DEFINE_N])),
+                    _response(_block("t1", "With $n = 12$ we go on.", shared_values=[{"symbol": "n", "role": "use"}])),
+                ],
+                {"src": ["s1"], "tgt": ["t1"]}, {"tgt": ["src"]}, _consistency_report(),
+            )
+            h.draft("src")
+            h.draft("tgt")
+            self.assertEqual(h.runtime.finalize().shared_value_fail, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
