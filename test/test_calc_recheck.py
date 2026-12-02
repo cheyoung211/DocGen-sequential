@@ -96,6 +96,16 @@ class ExpressionClaimTest(unittest.TestCase):
         claim = self._claim(f"{n('2', 2)}^{n('3')} - {n('2', 3)} - {n('2', 4)}", "4")
         self.assertEqual(compute_operation(claim.operation, claim.operands), 4.0)
 
+    def test_a_power_of_one_still_depends_on_its_exponent(self) -> None:
+        # dev pilot 2026-12-02: "$f(1) = 1^3 - 1 - 2 = -2$" was refused because
+        # changing the 3 does not change 1^3 at the text's own numbers
+        text = r"We get $f(1) = 1^3 - 1 - 2 = -2$ at the lower end."
+        c = number_candidates(text)
+        ref = lambda lit, occ=0: [x.ref for x in c if x.text == lit][occ]  # noqa: E731
+        claim = expression_claim_from_refs(
+            text, c, f"{ref('1', 1)}^{ref('3')} - {ref('1', 2)} - {ref('2')}", ref("-2"), "c1")
+        self.assertEqual(compute_operation(claim.operation, claim.operands), -2.0)
+
     def test_refusals(self) -> None:
         t = self._TEXT
         n = lambda lit, occ=0: _ref(t, lit, occ)  # noqa: E731

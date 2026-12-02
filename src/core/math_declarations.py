@@ -838,17 +838,30 @@ def expression_claim_from_refs(
         )
     operands = [by_ref[r].value for r in refs]
     value = compute_operation(operation, operands)  # ValueError if malformed / not finite
+    # A ref "matters" if changing it changes the value at the text's numbers
+    # OR at a generic point -- 1^3 does not depend on the 3 at base 1, but the
+    # expression does (dev pilot, "$f(1) = 1^3 - 1 - 2 = -2$"); n3 * 0 and
+    # n3 - n3 depend on n3 nowhere.
+    generic = [[v * 1.37 + 0.11 * (k + 1) for k, v in enumerate(operands)],
+               [abs(v) * 0.53 + 1.7 + 0.29 * k for k, v in enumerate(operands)]]
     for i in range(len(operands)):
         changed = False
-        for probe in (operands[i] + 1.0, operands[i] * 2.0 + 3.0):
-            trial = list(operands)
-            trial[i] = probe
+        for point in [list(operands)] + generic:
             try:
-                if abs(compute_operation(operation, trial) - value) > 1e-12 * max(1.0, abs(value)):
-                    changed = True
-                    break
+                at_point = compute_operation(operation, point)
             except ValueError:
-                changed = True
+                continue
+            for probe in (point[i] + 1.0, point[i] * 2.0 + 3.0):
+                trial = list(point)
+                trial[i] = probe
+                try:
+                    if abs(compute_operation(operation, trial) - at_point) > 1e-12 * max(1.0, abs(at_point)):
+                        changed = True
+                except ValueError:
+                    changed = True
+                if changed:
+                    break
+            if changed:
                 break
         if not changed:
             raise ValueError(f"{refs[i]} does not change the value of the expression")
