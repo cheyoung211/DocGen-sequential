@@ -57,7 +57,7 @@ from src.core.dependency_mapping import CrossSectionObligation
 from src.core.document_text import parse_content_blocks
 from src.core.math_claims import MathClaim, MathClaimCoverageReport, math_claim_for_recompute
 from src.core.math_declarations import observed_value
-from src.core.recompute_ops import RECOMPUTE_OPERATIONS
+from src.core.recompute_ops import compute_operation, is_supported_operation
 from src.core.schemas import (
     ArtifactKind,
     ArtifactRef,
@@ -441,11 +441,11 @@ class MathVerifier:
             operation = str(entry.get("operation"))
             operands = entry.get("operands") or []
             expected: Optional[float] = None
-            if operation in RECOMPUTE_OPERATIONS:
+            if is_supported_operation(operation):
                 # Reporting only -- the verdict above was decided by the
                 # checker; a failure here just leaves expected_value unset.
                 try:
-                    expected = float(RECOMPUTE_OPERATIONS[operation]([float(n) for n in operands]))
+                    expected = compute_operation(operation, [float(n) for n in operands])
                 except (ValueError, TypeError, ZeroDivisionError, OverflowError):
                     expected = None
             claim = math_claim_for_recompute(

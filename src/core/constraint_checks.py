@@ -149,6 +149,9 @@ from src.core.recompute_ops import (  # noqa: F401 -- aliases keep the old priva
     RECOMPUTE_OPERATION_ARITY as _RECOMPUTE_OPERATION_ARITY,
     RECOMPUTE_OPERATIONS as _RECOMPUTE_OPERATIONS,
     coerce_recompute_number as _coerce_recompute_number,
+    compute_operation as _compute_operation,
+    is_supported_operation as _is_supported_operation,
+    operation_arity as _operation_arity,
 )
 
 # The three constraint kinds this checker can actually evaluate; CSP_SMT
@@ -591,7 +594,7 @@ class BasicConstraintChecker:
         source_ref = raw_ref if isinstance(raw_ref, ArtifactRef) else ArtifactRef.model_validate(raw_ref)
         operation = values["operation"]
 
-        if operation not in _RECOMPUTE_OPERATIONS:
+        if not _is_supported_operation(operation):
             return Evidence(
                 constraint_id=constraint.constraint_id,
                 outcome=CheckOutcome.UNKNOWN,
@@ -713,7 +716,7 @@ class BasicConstraintChecker:
                 f"{_MAX_RECOMPUTE_INPUTS}-value execution bound -- not recomputed",
                 UnknownReason.SOLVER_TIMEOUT,
             )
-        required_arity = _RECOMPUTE_OPERATION_ARITY[operation]
+        required_arity = _operation_arity(operation)
         if required_arity is not None and len(numbers) != required_arity:
             return _unknown(
                 f"operation {operation!r} requires exactly {required_arity} source value(s), "
@@ -726,7 +729,7 @@ class BasicConstraintChecker:
                 UnknownReason.NOT_REPRESENTABLE,
             )
         try:
-            return float(_RECOMPUTE_OPERATIONS[operation](numbers)), None
+            return _compute_operation(operation, numbers), None
         except (ZeroDivisionError, ValueError, OverflowError, TypeError) as exc:
             # Division by zero (ratio/percentage/percentage_change), a
             # negative base with a fractional exponent (power -> complex,
@@ -758,7 +761,7 @@ class BasicConstraintChecker:
         input ref exists: a change to the artifact itself is what
         invalidates the verdict."""
         operation = values["operation"]
-        if operation not in _RECOMPUTE_OPERATIONS:
+        if not _is_supported_operation(operation):
             input_versions, missing_inputs = self._resolve_input_refs(constraint, [])
             return Evidence(
                 constraint_id=constraint.constraint_id,

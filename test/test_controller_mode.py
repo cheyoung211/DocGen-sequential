@@ -55,29 +55,42 @@ class MathRepairTest(unittest.TestCase):
             self.assertEqual(h.runtime.store.latest("b1").ref.version, 2)
             self.assertEqual(h.runtime.store.latest(DOCUMENT_ARTIFACT_ID).ref.kind, ArtifactKind.DOCUMENT)
 
-    def test_extract_mode_math_fail_is_redeclared_and_the_text_never_changes(self) -> None:
-        """Decision (a) holds in controller mode too."""
+    def test_extract_mode_misreading_is_rechecked_and_the_text_never_changes(self) -> None:
+        """The 2026-12-02 recheck holds in controller mode too."""
         growth = "Revenue rose from 100 to 120, a growth of 20 percent."
         misread = _spec(growth, "percentage", ["100", "120"], "20")
         with tempfile.TemporaryDirectory() as tmp:
             h = _extract_harness(
                 tmp,
                 [_response(_block("b1", growth)), _extraction(_answer("b1", [misread])),
-                 json.dumps({"claim": dict(misread, operation="percentage_change")})],
+                 json.dumps({"expression": "(n2 - n1) / n1 * 100"})],
             )
             _mirror(h, "sec")
             report = ControllerModeRunner(h.runtime).run_episode("after drafting")
             self.assertEqual(report.finish_reason, "resolved")
             saved = _saved(tmp)["b1"]
             self.assertEqual(saved["content"], growth)
-            self.assertEqual(saved["math_claims"][0]["operation"], "percentage_change")
+            self.assertTrue(saved["math_claims"][0]["operation"].startswith("expr:"))
 
-    def test_a_confirmed_text_error_stays_failed_and_the_episode_says_so(self) -> None:
+    def test_a_confirmed_text_error_is_fixed_and_the_episode_resolves(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = _extract_harness(
                 tmp,
                 [_response(_block("b1", _SUM)), _extraction(_answer("b1", [_spec(_SUM, "sum", ["12", "15", "8"], "36")])),
-                 json.dumps({"claim": None}), json.dumps({"claim": None})],
+                 json.dumps({"expression": "n1 + n2 + n3"})],
+            )
+            _mirror(h, "sec")
+            report = ControllerModeRunner(h.runtime).run_episode("after drafting")
+            self.assertEqual(report.finish_reason, "resolved")
+            self.assertEqual(_saved(tmp)["b1"]["content"], "The parts 12 + 15 + 8 add up to 35 in total.")
+            self.assertTrue(h.runtime.summary().verified)
+
+    def test_disagreeing_readings_stay_failed_and_the_episode_says_so(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _extract_harness(
+                tmp,
+                [_response(_block("b1", _SUM)), _extraction(_answer("b1", [_spec(_SUM, "sum", ["12", "15", "8"], "36")])),
+                 json.dumps({"expression": "n1 + n2"}), json.dumps({"expression": "n1 + n2"})],
             )
             _mirror(h, "sec")
             report = ControllerModeRunner(h.runtime).run_episode("after drafting")

@@ -48,7 +48,14 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 
 from src.common.schemas import DeclaredCalculation, MathAnchor
-from src.core.recompute_ops import RECOMPUTE_OPERATION_ARITY, RECOMPUTE_OPERATIONS
+from src.core.recompute_ops import (
+    EXPRESSION_PREFIX,
+    RECOMPUTE_OPERATION_ARITY,
+    RECOMPUTE_OPERATIONS,
+    compute_operation,
+    is_supported_operation,
+    operation_arity,
+)
 from src.core.shared_value_registry import NUMERIC_MATCH_TOLERANCE, find_bare_number_tokens
 
 #: ``[[calc:<claim_id>]]`` is the result; ``[[calc:<claim_id>#<i>]]`` is
@@ -121,18 +128,18 @@ def _validate_claims(claims: List[DeclaredCalculation]) -> List[MathDeclarationE
         if claim.claim_id in seen:
             errors.append(MathDeclarationError(claim_id=claim.claim_id, message="duplicate claim_id"))
         seen.add(claim.claim_id)
-        if claim.operation not in RECOMPUTE_OPERATIONS:
+        if not is_supported_operation(claim.operation):
             errors.append(
                 MathDeclarationError(
                     claim_id=claim.claim_id,
                     message=(
                         f"unsupported operation {claim.operation!r}; supported: "
-                        f"{sorted(RECOMPUTE_OPERATIONS)}"
+                        f"{sorted(RECOMPUTE_OPERATIONS)} or an 'expr:' arithmetic expression"
                     ),
                 )
             )
         else:
-            arity = RECOMPUTE_OPERATION_ARITY[claim.operation]
+            arity = operation_arity(claim.operation)
             if arity is None and not claim.operands:
                 errors.append(
                     MathDeclarationError(
@@ -777,6 +784,183 @@ def accept_indexed_calculations(
     return ExtractedCalculations(claims=accepted, rejected=rejected)
 
 
+
+# ---------------------------------------------------------------------------
+# Independent recheck of a failing claim (2026-12-02)
+# ---------------------------------------------------------------------------
+
+_REF_TOKEN = re.compile(r"\bn\d+\b")
+
+
+def expression_claim_from_refs(
+    content: str,
+    candidates: List[NumberCandidate],
+    expression: str,
+    result_ref: str,
+    claim_id: str,
+) -> DeclaredCalculation:
+    """The claim an independent re-read states: ``expression`` is arithmetic
+    over the block's number refs (``(n3 + n4) / n5``, ``^`` allowed for a
+    power) and its value is compared with the number at ``result_ref``.
+
+    Built from the text like ``accept_indexed_calculations``: the operands
+    are the literals' values in text order (``x0``, ``x1``, ...), the
+    anchors are their positions, ``decimals`` is how the result is written.
+    Raises ``ValueError`` when a ref does not exist, the result is used as
+    its own operand, an operand is not written the way the checker renders
+    it, the expression is malformed, or a ref does not change the value (a
+    "fit" like ``n3 * 0 + 1.5`` states no calculation)."""
+    by_ref = {c.ref: c for c in candidates}
+    if result_ref not in by_ref:
+        raise ValueError(f"unknown result ref {result_ref!r}")
+    if not isinstance(expression, str) or not expression.strip():
+        raise ValueError("the expression is empty")
+    refs: List[str] = []
+    for token in _REF_TOKEN.findall(expression):
+        if token not in refs:
+            refs.append(token)
+    # operands in text order (n1 before n2), whatever order the expression uses
+    refs.sort(key=lambda r: int(r[1:]))
+    if not refs:
+        raise ValueError("the expression uses no number of the block (refs like n3)")
+    missing = [r for r in refs if r not in by_ref]
+    if missing:
+        raise ValueError(f"unknown number ref(s) {missing}")
+    if result_ref in refs:
+        raise ValueError("the result cannot also be one of its operands")
+    index_of = {ref: i for i, ref in enumerate(refs)}
+    body = _REF_TOKEN.sub(lambda m: f"x{index_of[m.group(0)]}", expression.replace("^", "**"))
+    operation = EXPRESSION_PREFIX + " ".join(body.split())
+    operands = [by_ref[r].value for r in refs]
+    value = compute_operation(operation, operands)  # ValueError if malformed / not finite
+    for i in range(len(operands)):
+        changed = False
+        for probe in (operands[i] + 1.0, operands[i] * 2.0 + 3.0):
+            trial = list(operands)
+            trial[i] = probe
+            try:
+                if abs(compute_operation(operation, trial) - value) > 1e-12 * max(1.0, abs(value)):
+                    changed = True
+                    break
+            except ValueError:
+                changed = True
+                break
+        if not changed:
+            raise ValueError(f"{refs[i]} does not change the value of the expression")
+    result = by_ref[result_ref]
+    claim = DeclaredCalculation(
+        claim_id=claim_id,
+        operation=operation,
+        operands=operands,
+        result=result.value,
+        decimals=len(result.text.split(".", 1)[1]) if "." in result.text else 0,
+        result_anchors=[MathAnchor(line=result.line, offset=result.offset)],
+        operand_anchors=[[MathAnchor(line=by_ref[r].line, offset=by_ref[r].offset)] for r in refs],
+    )
+    problems = [e.message for e in _validate_claims([claim])]
+    for r in refs:
+        if format_rendered_number(by_ref[r].value) != by_ref[r].text:
+            problems.append(
+                f"operand {r} is written {by_ref[r].text!r}, which the checker cannot anchor"
+            )
+    if not problems:
+        problems = verify_declared_anchors(content, [claim])
+    if problems:
+        raise ValueError("; ".join(problems))
+    return claim
+
+
+def shows_value(claim: DeclaredCalculation, value: float) -> bool:
+    """Whether ``value`` is what the text shows for ``claim``'s result -- the
+    same comparison ``operations_reproducing`` uses (rendered text at the
+    claim's ``decimals``; ``NUMERIC_MATCH_TOLERANCE`` without decimals)."""
+    if not math.isfinite(value):
+        return False
+    shown_text = _rendered_text(claim, None)
+    if claim.decimals is not None:
+        return format_rendered_number(round(value, claim.decimals), claim.decimals) == shown_text
+    shown = observed_value(claim)
+    return abs(value - shown) <= NUMERIC_MATCH_TOLERANCE * max(1.0, abs(shown))
+
+
+def rewrite_claim_result(
+    content: str, claims: List[DeclaredCalculation], claim_id: str, new_claim: DeclaredCalculation
+) -> PatchedBlock:
+    """Replace claim ``claim_id`` by ``new_claim`` and write ``new_claim``'s
+    result (at its ``decimals``) at its result anchors. Only those numbers
+    change. Another claim that reads the same position (its operand, in a
+    chained calculation) takes the new number, so its declaration still
+    matches the page; it is checked again like every claim of the block.
+    Refused when the new result is not a plain literal, when a position is
+    another claim's RESULT, or when the block does not match its
+    declarations before or after."""
+    refused = lambda reasons: PatchedBlock(  # noqa: E731
+        content=content, claims=[c.model_copy(deep=True) for c in claims], errors=reasons
+    )
+    old = next((c for c in claims if c.claim_id == claim_id), None)
+    if old is None:
+        return refused([f"claim {claim_id!r} is not declared in this block"])
+    if new_claim.claim_id != claim_id:
+        return refused([f"the new claim must keep the id {claim_id!r}"])
+    problems = [e.message for e in _validate_claims([new_claim])]
+    if sorted(a.offset for a in new_claim.result_anchors) != sorted(a.offset for a in old.result_anchors):
+        problems.append("the new claim must have the failing claim's result position")
+    # the page as it is must match every declaration, the new claim's
+    # operands included (its result is the one number about to change)
+    before = verify_declared_anchors(content, claims) + verify_declared_anchors(
+        content, [new_claim.model_copy(update={"result": old.result, "decimals": old.decimals})]
+    )
+    if before:
+        problems.append("the block is not consistent with its declarations: " + "; ".join(before))
+    if problems:
+        return refused(problems)
+    others = [c for c in claims if c.claim_id != claim_id]
+    old_shown = _rendered_text(old, None)
+    new_shown = _rendered_text(new_claim, None)
+    offsets = sorted({a.offset for a in new_claim.result_anchors})
+    for other in others:
+        if any(a.offset in offsets for a in other.result_anchors):
+            problems.append(f"the result position is also claim {other.claim_id!r}'s result")
+    if problems:
+        return refused(problems)
+    pieces: List[str] = []
+    cursor = 0
+    for offset in offsets:
+        old_text = content[offset:offset + len(old_shown)]
+        if old_text != old_shown:
+            return refused([f"expected {old_shown!r} at offset {offset}, found {old_text!r}"])
+        pieces.append(content[cursor:offset])
+        pieces.append(new_shown)
+        cursor = offset + len(old_shown)
+    pieces.append(content[cursor:])
+    patched = "".join(pieces)
+    delta = len(new_shown) - len(old_shown)
+
+    def moved(anchor: MathAnchor) -> MathAnchor:
+        return MathAnchor(line=anchor.line, offset=anchor.offset + delta * sum(1 for o in offsets if o < anchor.offset))
+
+    new_value = float(new_shown)
+    out: List[DeclaredCalculation] = []
+    for claim in claims:
+        if claim.claim_id == claim_id:
+            copy = new_claim.model_copy(deep=True)
+            copy.result_anchors = [moved(a) for a in new_claim.result_anchors]
+            copy.operand_anchors = [[moved(a) for a in anchors] for anchors in new_claim.operand_anchors]
+        else:
+            copy = claim.model_copy(deep=True)
+            operands = list(copy.operands)
+            for index, anchors in enumerate(claim.operand_anchors):
+                if any(a.offset in offsets for a in anchors):
+                    operands[index] = new_value
+            copy.operands = operands
+            copy.result_anchors = [moved(a) for a in claim.result_anchors]
+            copy.operand_anchors = [[moved(a) for a in anchors] for anchors in claim.operand_anchors]
+        out.append(copy)
+    after = verify_declared_anchors(patched, out)
+    if after:
+        return refused(after)
+    return PatchedBlock(content=patched, claims=out, errors=[])
+
 #: Bumped whenever rendering/anchoring rules change, so a persisted record is
 #: always attributable to the rules that produced it (same convention as
 #: ``MARKDOWN_EMPHASIS_RULE_VERSION``). 1 = initial B4 rules.
@@ -800,6 +984,7 @@ def persist_math_declaration_pass(
     original_content: str,
     result: RenderedCalculations,
     latency_s: float,
+    rendered_content: Optional[str] = None,
 ) -> None:
     """One provenance record per render pass over one block, whatever the
     outcome (success, failure, nothing to render) -- the render step
@@ -817,7 +1002,9 @@ def persist_math_declaration_pass(
         "rule_version": MATH_DECLARATION_RULE_VERSION,
         "rendered": result.rendered,
         "original_content": original_content,
-        "rendered_content": result.content if result.rendered else None,
+        # a recheck records its outcome in ``errors`` and, when it rewrote the
+        # text, the new text here (2026-12-02)
+        "rendered_content": result.content if result.rendered else rendered_content,
         "claims": [claim.model_dump() for claim in result.claims],
         "errors": [error.model_dump() for error in result.errors],
         "transform_latency_s": latency_s,
@@ -831,6 +1018,9 @@ __all__ = [
     "MATH_DECLARATION_RULE_VERSION",
     "PatchedBlock",
     "drop_declarations",
+    "expression_claim_from_refs",
+    "rewrite_claim_result",
+    "shows_value",
     "patch_claim",
     "persist_math_declaration_pass",
     "MathDeclarationError",

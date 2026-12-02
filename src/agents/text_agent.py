@@ -45,12 +45,16 @@ from src.core.math_declarations import (
     tagged_text,
     format_rendered_number,
     drop_declarations,
+    expression_claim_from_refs,
     patch_claim,
     persist_math_declaration_pass,
+    rewrite_claim_result,
+    shows_value,
     render_declared_calculations,
     unrendered_placeholders,
     verify_declared_anchors,
 )
+from src.core.recompute_ops import compute_operation
 from src.dataset.schemas import DependencyRelation
 from src.evaluation.event_logger import AttemptTracker, EventLogger
 from src.evaluation.metrics.contract_satisfaction import _keywords
@@ -692,6 +696,41 @@ CALC_EXTRACTION_SYSTEM_PROMPT = (
     "object only."
 )
 
+#: Independent recheck of a failing calculation (2026-12-02, user decision:
+#: real calculation errors must be fixed). The re-reader is NOT told that a
+#: verifier failed, what it expected, or what was declared before -- it only
+#: says how the text obtains one number. See ``TextAgent._recheck_claim``.
+CALC_RECHECK_SYSTEM_PROMPT = (
+    "You read finished document text whose numbers are tagged with refs and state how the text obtains one "
+    "given number, as an arithmetic expression over the refs. You never write or change any text. Answer with "
+    "one JSON object only."
+)
+
+CALC_RECHECK_GUIDE = (
+    "Answer {\"expression\": \"...\"} with the arithmetic the text writes for that number: tagged refs (n3, n4, "
+    "...), + - * / ^, parentheses and sqrt(...). A constant the text uses without writing it as a tagged number "
+    "(the 100 that turns a fraction into a percentage) may be written as a plain number. Write what the text "
+    "computes, exactly as it states it, even if you believe the text is wrong -- do not correct it.\n"
+    "Answer {\"expression\": null} if the number is not obtained by arithmetic from other tagged numbers of this "
+    "block: it is given, measured or assumed, it is a label or a count, or it comes from a symbolic formula "
+    "whose inputs are not tagged numbers here.\n"
+    "Examples:\n"
+    "- \"$m = ([n1=3] + [n2=5]) / [n3=2] = [n4=4]$\", asked about n4: {\"expression\": \"(n1 + n2) / n3\"}\n"
+    "- \"$g([n1=3]) = [n2=3]^[n3=2] - [n4=3] - [n5=1] = [n6=5]$\", asked about n6: "
+    "{\"expression\": \"n2^n3 - n4 - n5\"}\n"
+    "- \"$\\sqrt{[n1=1]/[n2=4]} \\times [n3=0.2] = [n4=0.1]$\", asked about n4: "
+    "{\"expression\": \"sqrt(n1 / n2) * n3\"}\n"
+    "- \"revenue rose from [n1=100] to [n2=120], a growth of [n3=20] percent\", asked about n3: "
+    "{\"expression\": \"(n2 - n1) / n1 * 100\"}\n"
+    "- \"the price fell from [n1=40] to [n2=35], a [n3=12.5] percent drop\", asked about n3: "
+    "{\"expression\": \"(n1 - n2) / n1 * 100\"}\n"
+    "- \"a [n1=95] percent coverage leaves [n2=5] percent outside\", asked about n2: "
+    "{\"expression\": \"100 - n1\"}\n"
+    "- \"a sample of [n1=30] students\", asked about n1: {\"expression\": null}\n"
+    "A number inside a subscript or a label is never part of the arithmetic: the 1 of `Revenue_{t-1}`, the 1 "
+    "of \"Year 1\", the 3 of \"Step 3\". An exponent written on a number (2^3) is.\n"
+)
+
 #: Claim-level math repair (``TextAgent.repair_claim``): the model returns one
 #: corrected declaration, never text.
 CLAIM_REPAIR_SYSTEM_PROMPT = (
@@ -1108,7 +1147,7 @@ class TextAgent:
             outer_iteration=outer_iteration,
         )
         if self.calc_declaration_mode == "extract":
-            return self._redeclare_claim(
+            return self._recheck_claim(
                 node_id, block, claim, feedback, graph, persisted, sections_dir, tracker, usage_sink, max_attempts,
             )
         user_prompt = self._claim_repair_prompt(block, claim, feedback)
@@ -1179,7 +1218,7 @@ class TextAgent:
         tracker.record_exhausted()
         return None
 
-    def _redeclare_claim(
+    def _recheck_claim(
         self,
         node_id: str,
         block: ContentBlock,
@@ -1192,116 +1231,179 @@ class TextAgent:
         usage_sink: Optional[list],
         max_attempts: int,
     ) -> Optional[TextAgentOutput]:
-        """Extract-mode math repair (user decision 2026-11-27, option (a)):
-        the text is never changed. In the real extract-mode pilot every
-        claim repair that rewrote numbers broke a CORRECT text (7 of 7) --
-        the FAILs were the extractor's misreadings (wrong operation, wrong
-        operand order, a year taken as an operand), and rewriting the text
-        to match them is the wrong direction.
+        """Extract-mode math repair (user decision 2026-12-02: real
+        calculation errors must be fixed; replaces the 2026-11-27 option (a),
+        which never changed the text).
 
-        The extractor is shown the block (numbers tagged) and the claim it
-        declared, as refs, with the verifier's message, and either names
-        the calculation again (operation + refs; accepted only through
-        ``accept_indexed_calculations``, and only if it differs from the
-        failing one) or answers ``"claim": null`` -- "the text really states
-        this calculation", i.e. the text's arithmetic is wrong. That answer,
-        and every refused attempt, leaves the FAIL unresolved and the text
-        as it is; a ``claim_redeclare`` record says which happened.
-        Returns the saved output (claims changed, content identical) or
-        ``None``."""
+        Why not trust the extractor's own confirmation: on the G4 dev items
+        every "the text really states this calculation" answer (15) was a
+        misreading -- (1 + 2) / 2 declared as sum, 2^3 - 2 - 2 with the
+        exponent taken as an operand, sqrt(1/12) * 0.05 as a product. Fixing
+        the text on that signal would have broken correct text 14 times.
+
+        So the failing result is re-read independently: a fresh call is shown
+        the block (numbers tagged) and asked how the text obtains that one
+        number, as an arithmetic expression over the refs -- it is not told
+        that a check failed, what was expected, or what was declared. The
+        expression is evaluated here (``recompute_ops``, no ``eval``), and:
+
+        - it gives the number the text shows -> the first declaration was a
+          misreading; the claim becomes the expression, the text is unchanged
+          (``misread``);
+        - it gives the shown number with the opposite sign -> the text states
+          the size and says the direction in words; the claim is dropped as
+          out of scope (``sign_in_words``);
+        - the re-reader answers null (not a calculation of tagged numbers) ->
+          the claim is dropped as out of scope (``not_a_calculation``);
+        - it gives the value the failing claim recomputes to, not the shown
+          one -> two independent readings agree that the text's arithmetic is
+          wrong; ONLY the result number is rewritten to that value, at the
+          precision the text wrote it (``text_error_fixed``);
+        - anything else -> the readings disagree; nothing changes and the FAIL
+          stays unresolved (``disagreement``).
+
+        A malformed answer (unknown ref, bad expression, a ref that does not
+        change the value) is fed back once more. Returns the saved output, or
+        ``None`` when nothing changed. Every attempt is recorded
+        (``phase="claim_recheck"``) and the outcome is kept in the block's
+        ``metadata["math_rechecks"]``."""
         candidates = number_candidates(block.content)
-        by_offset = {c.offset: c.ref for c in candidates}
-        old_spec = {
-            "operation": claim.operation,
-            "operands": [by_offset.get(a[0].offset) if a else None for a in claim.operand_anchors],
-            "result": by_offset.get(claim.result_anchors[0].offset) if claim.result_anchors else None,
-        }
+        by_offset = {c.offset: c for c in candidates}
+        result_candidate = by_offset.get(claim.result_anchors[0].offset) if claim.result_anchors else None
+        try:
+            expected = compute_operation(claim.operation, list(claim.operands))
+        except (ValueError, KeyError) as exc:
+            expected = None
+            print(f"[TextAgent] Claim recheck for '{block.block_id}/{claim.claim_id}': the failing claim does not recompute ({exc})")
+        if result_candidate is None or expected is None:
+            tracker.record_exhausted()
+            return None
         base_prompt = (
-            "A verifier recomputed a calculation you declared in this block and it does not match.\n\n"
-            f"Verifier: {feedback}\n\n"
-            f"Declared calculation (numbers by ref): {json.dumps(old_spec)}\n\n"
-            "The text is NOT changed. Read the block again (numbers tagged [n3=1000000]) and decide:\n"
-            "- if the text states a different calculation (another operation, another operand order, or other "
-            "numbers), answer it: {\"claim\": {\"operation\": ..., \"operands\": [\"n..\", ...], \"result\": \"n..\"}}\n"
-            "- if the text really states exactly this calculation (so its arithmetic is wrong), answer "
-            "{\"claim\": null}.\n\n"
-            "Operations: `sum`, `mean`, `product`; `difference` is the first operand minus all the others; "
-            "`ratio` is a/b; `percentage` is a/b*100; `percentage_change` is (new-old)/old*100 with operands "
-            "[old, new]; `power` has operands [base, exponent].\n\n"
-            + CALC_EXTRACTION_PITFALLS
-            + "Answer {\"claim\": null} only after computing the declared operation on its operand values and "
-            "checking that those numbers really are what the text combines.\n\n"
-            f"Block:\n{tagged_text(block.content, candidates)}"
+            f"In the block below every number is tagged like [n3=1000000]. Look at "
+            f"[{result_candidate.ref}={result_candidate.text}]: how does the text obtain this number?\n\n"
+            + CALC_RECHECK_GUIDE
+            + f"\nBlock:\n{tagged_text(block.content, candidates)}\n\n"
+            f"Number: {result_candidate.ref}"
         )
+
+        def record(outcome: str, detail: str, claims: List[DeclaredCalculation], content: str) -> None:
+            persist_math_declaration_pass(
+                sections_dir, node_id, phase="claim_recheck", block_id=block.block_id,
+                original_content=block.content,
+                result=RenderedCalculations(
+                    content=content, claims=claims,
+                    errors=[MathDeclarationError(claim_id=claim.claim_id, message=f"[{outcome}] {detail}")],
+                ),
+                latency_s=0.0,
+                rendered_content=content if content != block.content else None,
+            )
+
         last_error: Optional[str] = None
         for attempt in range(1, max_attempts + 1):
             raw_response: Optional[str] = None
-            outcome = "refused"
             try:
                 raw_response = self.llm.generate(
-                    system_prompt=CALC_EXTRACTION_SYSTEM_PROMPT,
+                    system_prompt=CALC_RECHECK_SYSTEM_PROMPT,
                     user_prompt=base_prompt + (
                         f"\n\nYour previous answer was refused: {last_error}\nFix that and answer again."
                         if last_error else ""
                     ),
                     temperature=0.0,
-                    max_new_tokens=1024,
+                    max_new_tokens=512,
                     usage_sink=usage_sink,
                 )
                 data = json.loads(self.llm.extract_json_block(raw_response))
-                if not isinstance(data, dict) or "claim" not in data:
-                    raise ValueError('answer {"claim": {...}} or {"claim": null}')
-                spec = data["claim"]
-                if spec is None:
-                    outcome = "text_error_confirmed"
-                    raise ValueError("the extractor confirms the declared calculation: the text's arithmetic is wrong")
-                if isinstance(spec, dict) and spec.get("operation") == old_spec["operation"] \
-                        and spec.get("operands") == old_spec["operands"] and spec.get("result") == old_spec["result"]:
-                    raise ValueError(
-                        "that is the same calculation that failed; name a different one, or answer {\"claim\": null} "
-                        "if the text really states it"
+                if not isinstance(data, dict) or "expression" not in data:
+                    raise ValueError('answer {"expression": "..."} or {"expression": null}')
+                expression = data["expression"]
+                recheck = None
+                if expression is not None:
+                    if not isinstance(expression, str):
+                        raise ValueError("the expression must be a string or null")
+                    recheck = expression_claim_from_refs(
+                        block.content, candidates, expression, result_candidate.ref, claim.claim_id,
                     )
-                start = time.perf_counter()
-                result = accept_indexed_calculations(block.content, candidates, [spec])
-                latency_s = time.perf_counter() - start
-                if result.rejected:
-                    raise ValueError(result.rejected[0])
-                [redeclared] = result.claims
-                redeclared = redeclared.model_copy(update={"claim_id": claim.claim_id})
-                new_claims = [redeclared if c.claim_id == claim.claim_id else c for c in block.math_claims]
-                problems = verify_declared_anchors(block.content, new_claims)
-                if problems:
-                    raise ValueError("; ".join(problems))
-                outcome = "redeclared"
-            except Exception as exc:  # noqa: BLE001 -- every refusal is fed back; nothing changes on disk
+            except Exception as exc:  # noqa: BLE001 -- a malformed answer is fed back
                 last_error = f"{type(exc).__name__}: {exc}" if not isinstance(exc, ValueError) else str(exc)
-                persist_math_declaration_pass(
-                    sections_dir, node_id, phase="claim_redeclare", block_id=block.block_id,
-                    original_content=block.content,
-                    result=RenderedCalculations(
-                        content=block.content, claims=list(block.math_claims),
-                        errors=[MathDeclarationError(claim_id=claim.claim_id, message=f"[{outcome}] {last_error}")],
-                    ),
-                    latency_s=0.0,
-                )
+                record("refused", last_error, list(block.math_claims), block.content)
                 tracker.record_failure(attempt, "math_claim", last_error)
                 self._persist_failed_attempt(
-                    sections_dir, node_id, attempt=attempt, error_message=f"claim re-declaration: {last_error}",
+                    sections_dir, node_id, attempt=attempt, error_message=f"claim recheck: {last_error}",
                     failing_blocks=[block], raw_response=raw_response,
                 )
-                print(f"[TextAgent] Claim re-declaration {attempt}/{max_attempts} for '{block.block_id}/{claim.claim_id}': {last_error}")
-                if outcome == "text_error_confirmed":
-                    break  # asking again would only invite a different misreading
+                print(f"[TextAgent] Claim recheck {attempt}/{max_attempts} for '{block.block_id}/{claim.claim_id}': {last_error}")
                 continue
 
-            persist_math_declaration_pass(
-                sections_dir, node_id, phase="claim_redeclare", block_id=block.block_id,
-                original_content=block.content,
-                result=RenderedCalculations(content=block.content, claims=new_claims, errors=[]),
-                latency_s=latency_s,
-            )
+            others = [c for c in block.math_claims if c.claim_id != claim.claim_id]
+            content = block.content
+            out_of_scope: Optional[str] = None
+            if recheck is None:
+                outcome, detail = "not_a_calculation", "the independent re-read says the number is not computed from tagged numbers"
+                out_of_scope = detail
+                new_claims = others
+            else:
+                value = compute_operation(recheck.operation, list(recheck.operands))
+                shown = format_rendered_number(claim.result, claim.decimals)
+                if shows_value(claim, value):
+                    outcome = "misread"
+                    detail = f"{recheck.operation} = {value!r} gives the shown {shown}; the declaration is replaced"
+                    new_claims = [recheck if c.claim_id == claim.claim_id else c for c in block.math_claims]
+                elif shows_value(claim, -value):
+                    outcome = "sign_in_words"
+                    detail = f"{recheck.operation} = {value!r} is the shown {shown} with the opposite sign"
+                    out_of_scope = detail
+                    new_claims = others
+                elif claim.decimals is not None and format_rendered_number(round(value, claim.decimals), claim.decimals) \
+                        == format_rendered_number(round(expected, claim.decimals), claim.decimals):
+                    fixed = recheck.model_copy(update={"result": round(value, claim.decimals)})
+                    patched = rewrite_claim_result(block.content, list(block.math_claims), claim.claim_id, fixed)
+                    if (fixed.result < 0) != (claim.result < 0) and fixed.result != 0 and claim.result != 0:
+                        # "a loss of 7" -> "a loss of -5": the text says the
+                        # direction in words; a sign flip is not a safe edit
+                        outcome = "disagreement"
+                        detail = (
+                            f"both readings give {value!r}, but rewriting the shown {shown} would flip its sign; "
+                            "the direction may be stated in words"
+                        )
+                        new_claims = None
+                    elif not patched.patched:
+                        outcome = "disagreement"
+                        detail = f"both readings give {value!r}, but the result cannot be rewritten: {'; '.join(patched.errors)}"
+                        new_claims = None
+                    else:
+                        outcome = "text_error_fixed"
+                        detail = (
+                            f"the text shows {shown}; {claim.operation}({claim.operands}) and the independent "
+                            f"{recheck.operation} both give {value!r}; the result is rewritten to "
+                            f"{format_rendered_number(fixed.result, fixed.decimals)}"
+                        )
+                        content, new_claims = patched.content, patched.claims
+                else:
+                    outcome = "disagreement"
+                    detail = (
+                        f"the text shows {shown}, the failing claim gives {expected!r}, the independent "
+                        f"{recheck.operation} gives {value!r}"
+                    )
+                    new_claims = None
+
+            record(outcome, detail, list(new_claims) if new_claims is not None else list(block.math_claims), content)
+            print(f"[TextAgent] Claim recheck for '{block.block_id}/{claim.claim_id}': {outcome} -- {detail}")
+            if new_claims is None:
+                tracker.record_failure(attempt, "math_claim", f"[{outcome}] {detail}")
+                tracker.record_exhausted()
+                return None
+
+            metadata = dict(block.metadata or {})
+            metadata["math_rechecks"] = list(metadata.get("math_rechecks") or []) + [{
+                "claim_id": claim.claim_id, "outcome": outcome, "detail": detail,
+                "failing_claim": claim.model_dump(), "recheck_operation": recheck.operation if recheck else None,
+            }]
+            if out_of_scope is not None:
+                metadata["math_claims_out_of_scope"] = list(metadata.get("math_claims_out_of_scope") or []) + [{
+                    "claim": claim.model_dump(), "reason": f"{outcome}: {out_of_scope}",
+                }]
             self._snapshot_before_overwrite(sections_dir, node_id)
-            repaired = block.model_copy(update={"math_claims": new_claims})
+            repaired = block.model_copy(update={"content": content, "math_claims": new_claims, "metadata": metadata})
             output = persisted.model_copy(
                 update={"blocks": [repaired if b.block_id == block.block_id else b for b in persisted.blocks]}
             )
@@ -1310,7 +1412,6 @@ class TextAgent:
                 node_id, NodeStatus.DRAFTED, content=self._render_draft_with_anchors(list(output.blocks))
             )
             tracker.record_success(attempt, resulting_artifact_id=f"{node_id}.blocks.json")
-            print(f"[TextAgent] Re-declared claim '{claim.claim_id}' of block '{block.block_id}' in section: {node_id}")
             return output
 
         tracker.record_exhausted()

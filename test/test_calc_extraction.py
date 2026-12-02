@@ -26,6 +26,7 @@ from pathlib import Path
 from test.test_math_mvp_scenarios import _Harness, _block, _claim_reply, _response
 from src.agents.text_agent import (
     CALC_EXTRACTION_SYSTEM_PROMPT,
+    CALC_RECHECK_GUIDE,
     EXTRACT_MODE_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
     TextAgent,
@@ -238,8 +239,11 @@ class ExtractModeTextAgentTest(unittest.TestCase):
             self.assertTrue(dropped["reason"].startswith("extraction: "))
             summary = h.runtime.summary()
             self.assertEqual((summary.claims_pass, summary.claims_dropped), (1, 1))
-            self.assertIn("math_claims_dropped", {u.kind for u in summary.unresolved})
-            self.assertFalse(summary.verified)
+            # 2026-12-02: a claim that could not be anchored is out of scope --
+            # listed, not unresolved; the one checked claim passed
+            self.assertEqual(summary.unresolved, [])
+            self.assertEqual([u.kind for u in summary.out_of_scope], ["claims_not_checkable"])
+            self.assertTrue(summary.verified)
 
     def test_no_usable_answer_is_a_failed_extraction_and_never_reads_as_no_calculation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -294,10 +298,14 @@ class ExtractModeTextAgentTest(unittest.TestCase):
 
 
 class ExtractModeRuntimeTest(unittest.TestCase):
-    # 2026-11-27 decision (a): in extract mode a math FAIL never changes the
-    # text -- the extractor re-declares the calculation or confirms it
+    # 2026-12-02 decision (real calculation errors must be fixed): a FAILing
+    # claim's result is re-read independently as an expression over the
+    # tagged numbers; the text changes only when both readings agree on the
+    # same value and it is not the one the text shows
 
     _GROWTH = "Revenue rose from 100 to 120, a growth of 20 percent."
+    _DROP = "The price fell from 40 to 35, a 12.5 percent drop."
+    _CHAIN = "Revenue of 500 minus costs of 300 leaves a profit of 250, a margin of 50 percent."
 
     def _run(self, tmp, responses, text):
         h = _extract_harness(tmp, [_response(_block("b1", text))] + responses)
@@ -305,75 +313,166 @@ class ExtractModeRuntimeTest(unittest.TestCase):
         h.runtime.verify_and_repair_section("sec")
         return h, h.runtime.finalize()
 
-    def test_an_extractor_misreading_is_redeclared_and_the_text_is_untouched(self) -> None:
+    @staticmethod
+    def _records(tmp):
+        paths = sorted((Path(tmp) / "req" / "sections").glob("sec.math_declaration_pass_*.json"),
+                       key=lambda p: int(p.stem.rsplit("_", 1)[1]))
+        return [r for r in (json.loads(p.read_text()) for p in paths) if r["phase"] == "claim_recheck"]
+
+    def test_an_extractor_misreading_becomes_the_expression_and_the_text_is_untouched(self) -> None:
         misread = _spec(self._GROWTH, "percentage", ["100", "120"], "20")  # 100/120*100 = 83.3
         with tempfile.TemporaryDirectory() as tmp:
             h, summary = self._run(
                 tmp,
-                [
-                    _extraction(_answer("b1", [misread])),
-                    json.dumps({"claim": dict(misread, operation="percentage_change")}),
-                ],
+                [_extraction(_answer("b1", [misread])), json.dumps({"expression": "(n2 - n1) / n1 * 100"})],
                 self._GROWTH,
             )
             saved = _saved(tmp)["b1"]
             self.assertEqual(saved["content"], self._GROWTH)
-            self.assertEqual(saved["math_claims"][0]["operation"], "percentage_change")
+            self.assertEqual(saved["math_claims"][0]["operation"], "expr:(x1 - x0) / x0 * 100")  # text order
+            self.assertEqual(saved["math_claims"][0]["operands"], [100.0, 120.0])
             self.assertEqual((summary.claims_pass, summary.claims_fail, summary.repairs_succeeded), (1, 0, 1))
-            self.assertIn("[n1=100]", h.llm.prompts[2])  # re-declaration sees the tagged block
-            self.assertIn("The text is NOT changed", h.llm.prompts[2])
+            self.assertEqual(summary.claim_recheck_outcomes, {"misread": 1})
+            self.assertTrue(summary.verified)
 
-    def test_a_confirmed_text_error_stays_failed_and_the_text_stays_as_written(self) -> None:
+    def test_the_recheck_is_independent_of_the_failed_verdict(self) -> None:
+        misread = _spec(self._GROWTH, "percentage", ["100", "120"], "20")
+        with tempfile.TemporaryDirectory() as tmp:
+            h, _ = self._run(
+                tmp,
+                [_extraction(_answer("b1", [misread])), json.dumps({"expression": "(n2 - n1) / n1 * 100"})],
+                self._GROWTH,
+            )
+            prompt = h.llm.prompts[2]
+            self.assertIn("[n1=100]", prompt)
+            self.assertIn("Look at [n3=20]", prompt)
+            self.assertIn(CALC_RECHECK_GUIDE, prompt)
+            # not told that a check failed, what it expected, or what was declared
+            for leak in ("83.3", "verifier", "Verifier", "percentage(", '"operation"', "does not match"):
+                self.assertNotIn(leak, prompt)
+
+    def test_a_text_error_both_readings_agree_on_is_fixed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h, summary = self._run(
                 tmp,
-                [
-                    _extraction(_answer("b1", [_spec(_SUM, "sum", ["12", "15", "8"], "36")])),
-                    json.dumps({"claim": None}),
-                    json.dumps({"claim": None}),
-                ],
+                [_extraction(_answer("b1", [_spec(_SUM, "sum", ["12", "15", "8"], "36")])),
+                 json.dumps({"expression": "n1 + n2 + n3"})],
                 _SUM,
             )
-            self.assertEqual(_saved(tmp)["b1"]["content"], _SUM)  # 36 stays: reported, not rewritten
+            saved = _saved(tmp)["b1"]
+            self.assertEqual(saved["content"], "The parts 12 + 15 + 8 add up to 35 in total.")  # only the result
+            self.assertEqual((summary.claims_pass, summary.claims_fail), (1, 0))
+            self.assertEqual(summary.claim_recheck_outcomes, {"text_error_fixed": 1})
+            self.assertTrue(summary.verified)
+            [record] = self._records(tmp)
+            self.assertTrue(record["errors"][0]["message"].startswith("[text_error_fixed]"))
+            self.assertEqual(record["original_content"], _SUM)
+            self.assertEqual(record["rendered_content"], saved["content"])
+
+    def test_disagreeing_readings_leave_the_fail_and_the_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h, summary = self._run(
+                tmp,
+                [_extraction(_answer("b1", [_spec(_SUM, "sum", ["12", "15", "8"], "36")])),
+                 json.dumps({"expression": "n1 + n2"}), json.dumps({"expression": "n1 + n2"})],
+                _SUM,
+            )
+            self.assertEqual(_saved(tmp)["b1"]["content"], _SUM)
             self.assertEqual((summary.claims_pass, summary.claims_fail), (0, 1))
             self.assertIn("math_fail", {u.kind for u in summary.unresolved})
-            self.assertFalse(summary.verified)
-            records = [json.loads(p.read_text()) for p in sorted((Path(tmp) / "req" / "sections").glob("sec.math_declaration_pass_*.json"))]
-            confirmed = [r for r in records if r["phase"] == "claim_redeclare"]
-            self.assertTrue(confirmed and all(r["errors"][0]["message"].startswith("[text_error_confirmed]") for r in confirmed))
-            self.assertTrue(all(r["original_content"] == _SUM for r in confirmed))
+            self.assertEqual(summary.status, "unresolved")
+            self.assertTrue(all(r["errors"][0]["message"].startswith("[disagreement]") for r in self._records(tmp)))
 
-    def test_the_same_failing_calculation_is_refused_and_asked_again(self) -> None:
+    def test_not_a_calculation_is_out_of_scope_and_the_text_is_untouched(self) -> None:
         misread = _spec(self._GROWTH, "percentage", ["100", "120"], "20")
         with tempfile.TemporaryDirectory() as tmp:
             h, summary = self._run(
-                tmp,
-                [
-                    _extraction(_answer("b1", [misread])),
-                    json.dumps({"claim": misread}),
-                    json.dumps({"claim": dict(misread, operation="percentage_change")}),
-                ],
-                self._GROWTH,
+                tmp, [_extraction(_answer("b1", [misread])), json.dumps({"expression": None})], self._GROWTH,
             )
-            self.assertIn("same calculation that failed", h.llm.prompts[3])
-            self.assertEqual(summary.claims_pass, 1)
+            saved = _saved(tmp)["b1"]
+            self.assertEqual(saved["content"], self._GROWTH)
+            self.assertEqual(saved["math_claims"], [])
+            self.assertEqual(summary.unresolved, [])
+            self.assertEqual([u.kind for u in summary.out_of_scope], ["claim_out_of_scope"])
+            self.assertEqual(summary.claims_out_of_scope, 1)
+            self.assertFalse(summary.verified)  # nothing was decided: not a vacuous pass
+            self.assertEqual(summary.status, "nothing_checked")
 
-    def test_a_wrong_redeclaration_stays_failed_without_touching_the_text(self) -> None:
-        misread = _spec(self._GROWTH, "percentage", ["100", "120"], "20")
+    def test_a_size_stated_with_the_direction_in_words_is_out_of_scope(self) -> None:
+        drop = _spec(self._DROP, "percentage_change", ["40", "35"], "12.5")  # gives -12.5
+        with tempfile.TemporaryDirectory() as tmp:
+            h, summary = self._run(
+                tmp, [_extraction(_answer("b1", [drop])), json.dumps({"expression": "(n2 - n1) / n1 * 100"})],
+                self._DROP,
+            )
+            self.assertEqual(_saved(tmp)["b1"]["content"], self._DROP)  # never "-12.5 percent drop"
+            self.assertEqual(summary.claim_recheck_outcomes, {"sign_in_words": 1})
+            self.assertEqual(summary.unresolved, [])
+
+    def test_a_fix_that_would_flip_the_sign_is_refused(self) -> None:
+        # "a loss of 7": both readings give 10 - 15 = -5, but "a loss of -5"
+        # would be wrong -- the direction is in the words
+        text = "Sales of 10 against costs of 15 leave a loss of 7."
         with tempfile.TemporaryDirectory() as tmp:
             h, summary = self._run(
                 tmp,
-                [
-                    _extraction(_answer("b1", [misread])),
-                    json.dumps({"claim": dict(misread, operation="ratio")}),  # still wrong
-                    json.dumps({"claim": None}),
-                    json.dumps({"claim": None}),
-                ],
-                self._GROWTH,
+                [_extraction(_answer("b1", [_spec(text, "difference", ["10", "15"], "7")])),
+                 json.dumps({"expression": "n1 - n2"}), json.dumps({"expression": "n1 - n2"})],
+                text,
             )
-            self.assertEqual(_saved(tmp)["b1"]["content"], self._GROWTH)
+            self.assertEqual(_saved(tmp)["b1"]["content"], text)
             self.assertEqual(summary.claims_fail, 1)
-            self.assertEqual(summary.repairs_succeeded, 0)
+            self.assertIn("flip its sign", self._records(tmp)[0]["errors"][0]["message"])
+
+    def test_every_failing_calculation_of_a_block_gets_its_own_recheck(self) -> None:
+        # the repair budget was per block (2 rounds): a third wrong sum in the
+        # same block stayed unchecked. A claim-level recheck is budgeted per claim.
+        text = "First 12 + 15 = 28, then 5 + 6 = 12, and finally 2 + 2 = 5."
+        specs = [_spec(text, "sum", ["12", "15"], "28"), _spec(text, "sum", ["5", "6"], ("12", 1)),
+                 _spec(text, "sum", [("2", 0), ("2", 1)], ("5", 1))]
+        with tempfile.TemporaryDirectory() as tmp:
+            h, summary = self._run(
+                tmp,
+                [_extraction(_answer("b1", specs)), json.dumps({"expression": "n1 + n2"}),
+                 json.dumps({"expression": "n4 + n5"}), json.dumps({"expression": "n7 + n8"})],
+                text,
+            )
+            self.assertEqual(_saved(tmp)["b1"]["content"], "First 12 + 15 = 27, then 5 + 6 = 11, and finally 2 + 2 = 4.")
+            self.assertEqual((summary.claims_pass, summary.claims_fail), (3, 0))
+            self.assertEqual(summary.claim_recheck_outcomes, {"text_error_fixed": 3})
+
+    def test_a_malformed_recheck_is_fed_back_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h, summary = self._run(
+                tmp,
+                [_extraction(_answer("b1", [_spec(_SUM, "sum", ["12", "15", "8"], "36")])),
+                 json.dumps({"expression": "n1 * 0 + 36"}), json.dumps({"expression": "n1 + n2 + n3"})],
+                _SUM,
+            )
+            self.assertIn("previous answer was refused", h.llm.prompts[3])
+            self.assertIn("n1 does not change the value", h.llm.prompts[3])
+            self.assertEqual(_saved(tmp)["b1"]["content"], "The parts 12 + 15 + 8 add up to 35 in total.")
+
+    def test_a_fixed_result_flows_into_the_calculation_that_reads_it(self) -> None:
+        # c1: 500 - 300 = 250 (wrong, 200); c2: 250 / 500 * 100 = 50 reads c1's
+        # literal. Fixing c1 hands c2 the new number; c2 then fails (200/500 is
+        # 40) and is fixed the same way -- two rechecks, within the block's budget.
+        specs = [
+            _spec(self._CHAIN, "difference", ["500", "300"], "250"),
+            _spec(self._CHAIN, "percentage", ["250", "500"], "50"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            h, summary = self._run(
+                tmp,
+                [_extraction(_answer("b1", specs)),
+                 json.dumps({"expression": "n1 - n2"}), json.dumps({"expression": "n3 / n1 * 100"})],
+                self._CHAIN,
+            )
+            saved = _saved(tmp)["b1"]
+            self.assertEqual(saved["content"], "Revenue of 500 minus costs of 300 leaves a profit of 200, a margin of 40 percent.")
+            self.assertEqual((summary.claims_pass, summary.claims_fail), (2, 0))
+            self.assertEqual(summary.claim_recheck_outcomes, {"text_error_fixed": 2})
+            self.assertTrue(summary.verified)
 
     def test_a_regenerated_block_is_extracted_again_and_only_it(self) -> None:
         second = "The parts 10 + 15 + 8 add up to 33 in total."
@@ -416,24 +515,9 @@ class PromptGuidanceTest(unittest.TestCase):
         for case in ("`Revenue_{t-1}`", '"Year 1"', "percentage_change of [100, 120]", "12.5 percent drop"):
             self.assertIn(case, CALC_EXTRACTION_PITFALLS)
 
-    def test_the_redeclaration_prompt_lists_them_too(self) -> None:
-        from src.agents.text_agent import CALC_EXTRACTION_PITFALLS
-
-        misread = _spec(_TEXT, "percentage", ["100", "120"], ("20", 0))
-        with tempfile.TemporaryDirectory() as tmp:
-            h = _extract_harness(
-                tmp,
-                [
-                    _response(_block("b1", _TEXT)),
-                    _extraction(_answer("b1", [misread])),
-                    json.dumps({"claim": None}),
-                    json.dumps({"claim": None}),
-                ],
-            )
-            h.draft("sec")
-            h.runtime.verify_and_repair_section("sec")
-            self.assertIn(CALC_EXTRACTION_PITFALLS, h.llm.prompts[2])
-            self.assertIn('Answer {"claim": null} only after computing', h.llm.prompts[2])
+    def test_the_recheck_prompt_names_subscripts_and_labels(self) -> None:
+        for case in ("`Revenue_{t-1}`", '"Year 1"', "An exponent written on a number", '{"expression": null}'):
+            self.assertIn(case, CALC_RECHECK_GUIDE)
 
 
 if __name__ == "__main__":

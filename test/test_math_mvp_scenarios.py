@@ -546,7 +546,9 @@ class DifferentScopeTest(unittest.TestCase):
         # ... and it is not counted as satisfied either: it is listed as not checked, with the reason.
         self.assertFalse(summary.verified)
         self.assertEqual(summary.shared_value_pass, 0)
-        not_checked = [i for i in summary.unresolved if i.kind == "shared_value_not_checked"]
+        # 2026-12-02: listed as out of scope, not unresolved
+        self.assertNotIn("shared_value_not_checked", {i.kind for i in summary.unresolved})
+        not_checked = [i for i in summary.out_of_scope if i.kind == "shared_value_not_checked"]
         self.assertEqual(len(not_checked), 1)
         self.assertIn("declared scope differs", not_checked[0].detail)
         self.assertIn("worked_example_2", not_checked[0].detail)
@@ -563,7 +565,8 @@ class DifferentScopeTest(unittest.TestCase):
         h, summary = self._run(_DEFINE_N, {"symbol": "n", "role": "define"}, "In this example let $n = 12$.")
         self.assertEqual(summary.shared_value_fail, 0)
         self.assertEqual(h.llm.calls, 2)
-        self.assertIn("shared_value_not_checked", {i.kind for i in summary.unresolved})
+        self.assertIn("shared_value_not_checked", {i.kind for i in summary.out_of_scope})
+        self.assertNotIn("shared_value_not_checked", {i.kind for i in summary.unresolved})
 
     def test_a_target_that_declares_nothing_and_reuses_the_letter_is_not_compared(self) -> None:
         tmp = tempfile.TemporaryDirectory()

@@ -144,8 +144,13 @@ class DropDeclarationsTest(unittest.TestCase):
             summary = h.runtime.finalize()
             self.assertEqual((summary.blocks_with_dropped_claims, summary.claims_dropped), (1, 1))
             self.assertEqual(summary.claims_declared, 0)
-            self.assertIn("math_claims_dropped", {u.kind for u in summary.unresolved})
+            # user decision 2026-12-02: a dropped claim is out of scope, not
+            # unresolved -- and never a PASS: nothing was decided
+            self.assertEqual(summary.unresolved, [])
+            self.assertEqual([u.kind for u in summary.out_of_scope], ["claims_not_checkable"])
+            self.assertEqual(summary.claims_out_of_scope, 1)
             self.assertFalse(summary.verified)
+            self.assertEqual(summary.status, "nothing_checked")
 
     def test_an_earlier_attempt_never_drops(self) -> None:
         bad = _response(_block("b1", _UNPLACED, math_claims=[_sum_claim(35)]))
@@ -463,11 +468,18 @@ class ReuseInheritsSourceStateTest(unittest.TestCase):
             self.assertEqual(summary.reuse_inherited, [])
             self.assertFalse(summary.verified)
 
-    def test_a_source_with_no_checked_calculation_is_not_verified(self) -> None:
+    def test_a_source_with_no_checked_calculation_is_out_of_scope_not_inherited(self) -> None:
+        # user decision 2026-12-02: non-numeric reused material is out of the
+        # math verifier's scope -- not unresolved, and not inherited as verified
         with tempfile.TemporaryDirectory() as tmp:
             summary = _reuse_run(tmp, [_response(_block("s1", _SRC))], [_obligation("reuse_def", relation=_REUSE)])
-            [item] = [u for u in summary.unresolved if u.kind == "reuse_source_unverified"]
-            self.assertIn("no declared calculation in 'src' was checked and passed", item.detail)
+            self.assertEqual(summary.unresolved, [])
+            [item] = [u for u in summary.out_of_scope if u.kind == "reuse_not_numeric"]
+            self.assertEqual((item.artifact_id, item.constraint_id), ("tgt", "reuse_def::tgt"))
+            self.assertIn("no declared calculation in the source was checked and passed", item.detail)
+            self.assertEqual(summary.reuse_inherited, [])
+            self.assertFalse(summary.verified)  # nothing was decided at all
+            self.assertEqual(summary.status, "nothing_checked")
 
     def test_a_source_repaired_to_pass_is_inherited_from_its_latest_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -485,12 +497,42 @@ class ReuseInheritsSourceStateTest(unittest.TestCase):
                 tmp, [_response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(35)]))],
                 [_obligation("consistent", relation=DependencyRelation.MUST_BE_CONSISTENT_WITH)],
             )
-            self.assertEqual([u.kind for u in summary.unresolved], ["shared_value_not_checked"])
+            # 2026-12-02: no comparable declaration -> out of scope, not unresolved
+            self.assertEqual(summary.unresolved, [])
+            self.assertEqual([u.kind for u in summary.out_of_scope], ["shared_value_not_checked"])
             self.assertEqual(summary.reuse_inherited, [])
+            self.assertTrue(summary.verified)  # the source's sum was decided and passed
 
     def test_an_unverified_source_upstream_propagates_along_a_reuse_chain(self) -> None:
-        # top (no calculation) -> src (PASS) -> tgt: src's own reuse of top is
-        # not verified, so src is not verified either, and neither is tgt's reuse
+        # top (wrong sum, repair not carried out) -> src (PASS) -> tgt: src's
+        # own reuse of top is not verified, so neither is tgt's reuse of src.
+        # top is drafted last so its failed repair has no scripted reply.
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _harness(
+                tmp,
+                [
+                    _response(_block("s1", _SUM_TEXT, math_claims=[_sum_claim(35)])),
+                    _response(_block("t1", _CITED)),
+                    _response(_block("p1", _SUM_TEXT, math_claims=[_sum_claim(36)])),
+                ],
+                {"top": ["p1"], "src": ["s1"], "tgt": ["t1"]},
+                _report(
+                    _obligation("reuse_top", relation=_REUSE, source="top", target="src"),
+                    _obligation("reuse_src", relation=_REUSE, source="src", target="tgt"),
+                ),
+            )
+            _draft(h, "src", "tgt", "top")
+            h.runtime.finalize()
+            summary = h.runtime.summary()
+            by_target = {u.artifact_id: u for u in summary.unresolved if u.kind == "reuse_source_unverified"}
+            self.assertEqual(set(by_target), {"src", "tgt"})
+            self.assertIn("math_fail", by_target["src"].detail)
+            self.assertIn("'src' reuses 'top', which is not verified", by_target["tgt"].detail)
+            self.assertEqual(summary.reuse_inherited, [])
+
+    def test_a_non_numeric_upstream_does_not_block_a_reuse_chain(self) -> None:
+        # top (no calculation) -> src (PASS) -> tgt (2026-12-02): top's reuse is
+        # out of scope, and src -- verified, nothing open -- passes it on
         with tempfile.TemporaryDirectory() as tmp:
             h = _harness(
                 tmp,
@@ -508,10 +550,11 @@ class ReuseInheritsSourceStateTest(unittest.TestCase):
             _draft(h, "top", "src", "tgt")
             h.runtime.finalize()
             summary = h.runtime.summary()
-            by_target = {u.artifact_id: u for u in summary.unresolved if u.kind == "reuse_source_unverified"}
-            self.assertEqual(set(by_target), {"src", "tgt"})
-            self.assertIn("'src' reuses 'top', which is not verified", by_target["tgt"].detail)
-            self.assertEqual(summary.reuse_inherited, [])
+            self.assertEqual(summary.unresolved, [])
+            self.assertEqual([(u.kind, u.artifact_id) for u in summary.out_of_scope], [("reuse_not_numeric", "src")])
+            self.assertEqual([i.constraint_id for i in summary.reuse_inherited], ["reuse_src::tgt"])
+            self.assertTrue(summary.verified)
+            self.assertEqual(summary.status, "verified")
 
     def test_a_reuse_cycle_is_not_verified(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

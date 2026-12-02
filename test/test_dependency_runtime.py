@@ -362,8 +362,10 @@ class CitationIsNotReuseTest(unittest.TestCase):
             self.assertTrue(dependency.verified)  # its scope: references/order only
             self.assertIn("must_reuse/must_be_consistent_with", dependency.scope)
             # 2026-11-27: the reuse takes the source's state; the source has no
-            # checked calculation, so the reuse is unresolved, not inherited
-            self.assertIn("reuse_source_unverified", {u.kind for u in math.unresolved})
+            # checked calculation -- 2026-12-02: so the reuse is out of scope,
+            # neither unresolved nor inherited
+            self.assertNotIn("reuse_source_unverified", {u.kind for u in math.unresolved})
+            self.assertIn("reuse_not_numeric", {u.kind for u in math.out_of_scope})
             self.assertEqual(math.reuse_inherited, [])
             self.assertFalse(math.verified)
 

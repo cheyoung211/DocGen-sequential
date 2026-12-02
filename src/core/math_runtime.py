@@ -179,13 +179,15 @@ class RepairRoute(BaseModel):
 class UnresolvedItem(BaseModel):
     """One thing the run could not close. ``kind`` is one of
     ``math_fail``, ``math_unknown``, ``shared_value_fail``,
-    ``shared_value_unknown``, ``shared_value_not_checked``,
+    ``shared_value_unknown``, ``shared_value_declaration_conflict``,
     ``repair_not_carried_out``, ``repair_budget_exhausted``,
     ``check_not_executed``, ``latest_version_unverified``,
-    ``math_claims_dropped``, ``math_extraction_failed``,
-    ``reuse_source_unverified`` (math family), and
-    ``reference_fail``, ``reference_unknown``, ``order_fail``,
-    ``order_unknown``, ``dependency_unmapped`` (dependency family)."""
+    ``math_extraction_failed``, ``reuse_source_unverified`` (math family),
+    and ``reference_fail``, ``reference_unknown``, ``order_fail``,
+    ``order_unknown``, ``dependency_unmapped``, ``shared_value_not_checked``
+    (dependency family, when the math family is off). Since 2026-12-02 the
+    math summary lists dropped claims, non-numeric reuse and undeclared
+    shared values as ``OutOfScopeItem`` instead."""
 
     kind: str
     artifact_id: str
@@ -194,12 +196,33 @@ class UnresolvedItem(BaseModel):
     family: str = FAMILY_MATH
 
 
+class OutOfScopeItem(UnresolvedItem):
+    """Something the math verifier does not check -- listed so it stays
+    visible, but not unresolved (user decision 2026-12-02: "미해결 claim과
+    검사 범위 밖을 분리해서 검사 범위 밖은 통과하도록"). ``kind`` is one of
+    ``claims_not_checkable`` (the extractor named calculations that could
+    not be anchored as numeric claims: symbols as operands, a result that
+    is one of its own operands, a notation the checker does not read),
+    ``claim_out_of_scope`` (an independent re-read of a failing claim found
+    no calculation of tagged numbers, or the sign stated in words),
+    ``shared_value_not_checked`` (a must_reuse/must_be_consistent_with
+    obligation with no comparable numeric declaration) and
+    ``reuse_not_numeric`` (a must_reuse whose source has nothing numeric
+    and nothing unresolved). Being out of scope is NOT a PASS: nothing was
+    verified about it, and it never counts toward ``verified``."""
+
+
 class MathVerificationSummary(BaseModel):
     """The closing report written into the run log. Every count is derived
     from what the verifier actually returned. ``verified`` is True only
     when nothing is unresolved AND at least one declared claim or
     shared-value obligation was actually decided -- "nothing was declared"
-    is ``verified=False`` with zero claims, never a vacuous pass."""
+    is ``verified=False`` with zero claims, never a vacuous pass.
+
+    ``status`` (2026-12-02): ``"verified"``, ``"unresolved"`` (something in
+    scope is open), or ``"nothing_checked"`` (nothing unresolved, but no
+    verdict was decided either -- e.g. everything was out of scope).
+    Out-of-scope items are in ``out_of_scope``, never in ``unresolved``."""
 
     enabled: bool = True
     claims_declared: int = 0
@@ -231,6 +254,16 @@ class MathVerificationSummary(BaseModel):
     checks_executed: int = 0
     check_latency_s_total: float = 0.0
     unresolved: List[UnresolvedItem] = Field(default_factory=list)
+    #: claims the extractor named that could not be checked (dropped at
+    #: extraction) plus failing claims an independent re-read put out of
+    #: scope (``TextAgent._recheck_claim``)
+    claims_out_of_scope: int = 0
+    out_of_scope: List[OutOfScopeItem] = Field(default_factory=list)
+    #: outcome -> count of the independent rechecks of failing claims
+    #: (``misread``, ``text_error_fixed``, ``not_a_calculation``,
+    #: ``sign_in_words``; a ``disagreement`` leaves no trace on the block and
+    #: is visible as the FAIL that stays)
+    claim_recheck_outcomes: Dict[str, int] = Field(default_factory=dict)
     declaration_conflicts: Dict[str, str] = Field(default_factory=dict)
     #: obligation key -> {symbol: why it was not compared} (B5: declared scopes differ)
     declarations_not_compared: Dict[str, Dict[str, str]] = Field(default_factory=dict)
@@ -239,6 +272,7 @@ class MathVerificationSummary(BaseModel):
     #: verified; whether the target really reuses it is NOT checked
     reuse_inherited: List["ReuseInheritance"] = Field(default_factory=list)
     verified: bool = False
+    status: str = "nothing_checked"
 
 
 class ReuseInheritance(BaseModel):
@@ -293,6 +327,16 @@ class DependencyVerificationSummary(BaseModel):
     check_latency_s_total: float = 0.0
     unresolved: List[UnresolvedItem] = Field(default_factory=list)
     verified: bool = False
+
+
+def _claim_level(route: "RepairRoute") -> bool:
+    """A declared-calculation FAIL, repaired claim by claim."""
+    return route.error_code == "math_recompute" and route.claim_id is not None
+
+
+def _budget_key(route: "RepairRoute") -> Tuple[str, str, str, str]:
+    claim = (route.claim_id or "") if _claim_level(route) else ""
+    return (route.family, route.section_id, route.block_id, claim)
 
 
 def _content(store: ArtifactGraphStore, artifact_id: str) -> Optional[str]:
@@ -575,7 +619,11 @@ class MathVerificationRuntime:
         #: (family, section, block) -> repair rounds spent. Per family: a
         #: block patched once for a citation has not used up its budget
         #: for a wrong calculation, and vice versa.
-        self._repairs_per_block: Dict[Tuple[str, str, str], int] = {}
+        #: repairs spent per (family, section, block, claim) -- claim is "" for a
+        #: block-level repair; a claim-level recheck has its own budget per claim
+        #: (2026-12-02: a block with several failing calculations had all but
+        #: two left unchecked when the budget was per block)
+        self._repairs_per_block: Dict[Tuple[str, str, str, str], int] = {}
         self._coverage_by_section: Dict[str, MathVerificationReport] = {}
         self._events: List[UnresolvedItem] = []
         self._repairs_attempted: Dict[str, int] = {FAMILY_MATH: 0, FAMILY_DEPENDENCY: 0}
@@ -867,11 +915,14 @@ class MathVerificationRuntime:
         ran out (as opposed to there being no place to repair)."""
         if route is None:
             return
-        if self._repairs_per_block.get((route.family, route.section_id, route.block_id), 0) >= self._max_repair_rounds:
+        if self._repairs_per_block.get(_budget_key(route), 0) >= self._max_repair_rounds:
             self._add_event(
                 UnresolvedItem(
                     kind="repair_budget_exhausted", artifact_id=route.block_id, constraint_id=route.constraint_id,
-                    detail=f"{self._max_repair_rounds} {route.family} repair round(s) already spent on this block",
+                    detail=(
+                        f"{self._max_repair_rounds} {route.family} repair round(s) already spent on this "
+                        + (f"claim ({route.claim_id})" if _claim_level(route) else "block")
+                    ),
                     family=route.family,
                 )
             )
@@ -911,7 +962,7 @@ class MathVerificationRuntime:
         nothing to the store: the legacy path mirrors afterwards, the
         controller mode's producer and repair executor do. Same return
         values as ``_apply_route``."""
-        key = (route.family, route.section_id, route.block_id)
+        key = _budget_key(route)
         if self._repairs_per_block.get(key, 0) >= self._max_repair_rounds:
             self._note_if_budget_spent(route)
             return "skipped"
@@ -929,7 +980,7 @@ class MathVerificationRuntime:
         # A declared-calculation FAIL is repaired at claim level (user
         # decision 2026-11-26): only that claim's declaration and the numbers
         # at its anchors change, never the rest of the block.
-        claim_level = route.error_code == "math_recompute" and route.claim_id is not None
+        claim_level = _claim_level(route)
         try:
             if claim_level:
                 output = self._text_agent.repair_claim(
@@ -1035,11 +1086,11 @@ class MathVerificationRuntime:
         return route_failure(evidence, self.store, self._block_section) if actionable else None
 
     def repair_budget_left(self, route: RepairRoute) -> bool:
-        return self._repairs_per_block.get((route.family, route.section_id, route.block_id), 0) < self._max_repair_rounds
+        return self._repairs_per_block.get(_budget_key(route), 0) < self._max_repair_rounds
 
     def repairs_spent(self, route: RepairRoute) -> int:
-        """Repairs already spent on this route's (family, block)."""
-        return self._repairs_per_block.get((route.family, route.section_id, route.block_id), 0)
+        """Repairs already spent on this route's (family, block[, claim])."""
+        return self._repairs_per_block.get(_budget_key(route), 0)
 
     @property
     def max_repair_rounds(self) -> int:
@@ -1188,27 +1239,35 @@ class MathVerificationRuntime:
                 break
         return changed
 
+    #: safety cap on check-and-repair rounds per section; the real bound is
+    #: the per-(block | claim) repair budget, which every attempt spends
+    _MAX_SECTION_REPAIR_ROUNDS = 50
+
     def _verify_and_repair_math(self, node_id: str) -> bool:
+        """Check the section, repair one failing route per block, check again
+        -- until nothing fails or no failing route has budget left. Since
+        2026-12-02 a claim-level recheck is budgeted per claim, so a block
+        with several failing calculations gets a recheck for each (before,
+        the loop stopped after ``max_repair_rounds`` rounds per section)."""
         changed = False
-        for round_index in range(self._max_repair_rounds + 1):
+        for _ in range(self._MAX_SECTION_REPAIR_ROUNDS):
             evidence = self._check_section_math(node_id)
             failing = [e for e in evidence if e.outcome == CheckOutcome.FAIL]
-            if failing and round_index == self._max_repair_rounds:
-                for item in failing:
-                    self._note_if_budget_spent(route_failure(item, self.store, self._block_section))
-            if not failing or round_index == self._max_repair_rounds:
+            if not failing:
                 break
             seen_blocks: Set[str] = set()
             attempted = False
             for item in failing:
                 route = route_failure(item, self.store, self._block_section)
-                if route is None or route.block_id in seen_blocks:
+                if route is None or route.block_id in seen_blocks or not self.repair_budget_left(route):
                     continue
                 seen_blocks.add(route.block_id)
                 result = self._apply_route(route)
                 attempted |= result != "skipped"
                 changed |= result == "repaired"
             if not attempted:
+                for item in failing:
+                    self._note_if_budget_spent(route_failure(item, self.store, self._block_section))
                 break
         return changed
 
@@ -1337,16 +1396,32 @@ class MathVerificationRuntime:
                 if dropped:
                     out.blocks_with_dropped_claims += 1
                     out.claims_dropped += len(dropped.get("claims") or [])
-                    unresolved.append(
-                        UnresolvedItem(
-                            kind="math_claims_dropped", artifact_id=block.block_id,
+                    out.claims_out_of_scope += len(dropped.get("claims") or [])
+                    # user decision 2026-12-02: out of scope, not unresolved
+                    out.out_of_scope.append(
+                        OutOfScopeItem(
+                            kind="claims_not_checkable", artifact_id=block.block_id,
                             detail=(
-                                "the block's declared calculations could not be rendered on the last drafting "
-                                "attempt and were dropped so the document could be generated; its numbers are "
-                                f"unverified ({dropped.get('reason', '')[:300]})"
+                                "calculations named for this block could not be anchored as numeric claims and "
+                                f"were not checked ({dropped.get('reason', '')[:300]})"
                             ),
                         )
                     )
+                metadata = block.metadata if isinstance(block.metadata, dict) else {}
+                for entry in metadata.get("math_claims_out_of_scope") or []:
+                    out.claims_out_of_scope += 1
+                    claim_id = (entry.get("claim") or {}).get("claim_id") if isinstance(entry, dict) else None
+                    out.out_of_scope.append(
+                        OutOfScopeItem(
+                            kind="claim_out_of_scope", artifact_id=block.block_id,
+                            constraint_id=math_constraint_id(block.block_id, block.block_id, claim_id) if claim_id else None,
+                            detail=str((entry or {}).get("reason", ""))[:300],
+                        )
+                    )
+                for entry in metadata.get("math_rechecks") or []:
+                    outcome = str((entry or {}).get("outcome", "")) if isinstance(entry, dict) else ""
+                    if outcome:
+                        out.claim_recheck_outcomes[outcome] = out.claim_recheck_outcomes.get(outcome, 0) + 1
                 extraction = block.metadata.get("math_extraction") if isinstance(block.metadata, dict) else None
                 if isinstance(extraction, dict) and extraction.get("status") == "failed":
                     out.blocks_extraction_failed += 1
@@ -1408,16 +1483,27 @@ class MathVerificationRuntime:
                 inherit.append(obligation)
                 continue
             left_out = self.resolver.not_compared.get(key)
+            conflict = self.resolver.conflicts.get(key)
+            artifact_id = obligation.matched_target_section_id or obligation.target_section_id
+            if conflict and not left_out:
+                # the sections DID declare the shared value, but inconsistently
+                # (scope/unit/assumptions disagree): an open problem in scope
+                unresolved.append(
+                    UnresolvedItem(
+                        kind="shared_value_declaration_conflict", artifact_id=artifact_id, constraint_id=key,
+                        detail=f"{obligation.relation.value} obligation was not compared: {conflict}",
+                    )
+                )
+                continue
             reason = (
                 "; ".join(f"{symbol}: {why}" for symbol, why in sorted(left_out.items())) if left_out
-                else self.resolver.conflicts.get(key)
-                or "the source did not declare (role=define) and the target did not declare (role=use) a shared value"
+                else "the source did not declare (role=define) and the target did not declare (role=use) a shared value"
             )
-            unresolved.append(
-                UnresolvedItem(
-                    kind="shared_value_not_checked",
-                    artifact_id=obligation.matched_target_section_id or obligation.target_section_id,
-                    constraint_id=key,
+            # user decision 2026-12-02: no comparable numeric declaration =
+            # out of the math verifier's scope, not unresolved
+            out.out_of_scope.append(
+                OutOfScopeItem(
+                    kind="shared_value_not_checked", artifact_id=artifact_id, constraint_id=key,
                     detail=(
                         f"{obligation.relation.value} obligation was not checked: {reason}. "
                         "A reused definition or other non-numeric content is not verified by the math "
@@ -1457,6 +1543,7 @@ class MathVerificationRuntime:
         out.unresolved = unresolved
         decided = out.claims_pass + out.claims_fail + out.shared_value_pass + out.shared_value_fail
         out.verified = not unresolved and decided > 0
+        out.status = "unresolved" if unresolved else ("verified" if out.verified else "nothing_checked")
         return out
 
     def _settle_reused_sources(
@@ -1476,8 +1563,10 @@ class MathVerificationRuntime:
         a failed repair, a check not executed, ...) -- and, if it reuses
         another section itself, that reuse is verified too (a cycle is not).
         Then the obligation is listed in ``reuse_inherited`` and is not
-        unresolved; otherwise it is unresolved as ``reuse_source_unverified``
-        with the source's reasons. Computed from the live state at summary
+        unresolved; when something about the source is unresolved it is
+        unresolved as ``reuse_source_unverified`` with the reasons; when the
+        source has no PASS but nothing unresolved either (non-numeric
+        material) it is out of scope as ``reuse_not_numeric`` (2026-12-02). Computed from the live state at summary
         time, so a source repaired later is reflected on the next summary.
 
         What this does NOT establish: that the target actually reuses the
@@ -1495,9 +1584,10 @@ class MathVerificationRuntime:
                 return memo[section_id]
             if section_id in visiting:
                 return [f"its reuse chain is circular ({' -> '.join(visiting + (section_id,))})"]
+            # Only BLOCKING reasons (2026-12-02): a source with nothing numeric
+            # that passed but nothing open either is out of scope below, and
+            # does not block a section that reuses it in turn.
             reasons: List[str] = []
-            if not section_pass.get(section_id):
-                reasons.append(f"no declared calculation in {section_id!r} was checked and passed")
             scope = {section_id} | section_blocks.get(section_id, set())
             kinds = sorted({item.kind for item in base if item.artifact_id in scope})
             if kinds:
@@ -1524,6 +1614,19 @@ class MathVerificationRuntime:
                         detail=(
                             f"must_reuse of {source!r} takes the source's verification state, and the source is "
                             "not verified: " + "; ".join(reasons)
+                        ),
+                    )
+                )
+            elif not section_pass.get(source):
+                # user decision 2026-12-02: nothing numeric to inherit and
+                # nothing open -- out of scope, not unresolved
+                out.out_of_scope.append(
+                    OutOfScopeItem(
+                        kind="reuse_not_numeric", artifact_id=target, constraint_id=key,
+                        detail=(
+                            f"must_reuse of {source!r}: no declared calculation in the source was checked and "
+                            "passed, and nothing about it is unresolved -- the reused material is not numeric "
+                            "and is not verified by the math verifier"
                         ),
                     )
                 )

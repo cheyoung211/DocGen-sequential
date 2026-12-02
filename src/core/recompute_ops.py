@@ -61,7 +61,9 @@ def _power(numbers: List[float]) -> float:
 # arbitrary-formula eval path (which would be a real code-execution
 # surface over source content, not a narrow deterministic tool). Any
 # operation name not listed here is UNKNOWN/NOT_REPRESENTABLE, exactly
-# like an unimplemented ConstraintKind.
+# like an unimplemented ConstraintKind. (2026-12-02: ``expr:`` claims are
+# the one addition -- a whitelisted arithmetic AST interpreted node by
+# node, never ``eval``; see the end of this module.)
 RECOMPUTE_OPERATIONS = {
     "sum": sum,
     "mean": _mean,
@@ -146,3 +148,169 @@ def coerce_recompute_number(raw: Any) -> float:
     if not math.isfinite(value):
         raise ValueError(f"{raw!r} is not a finite number (NaN/Infinity are not valid recompute inputs)")
     return value
+
+
+# ---------------------------------------------------------------------------
+# Arithmetic expressions (2026-12-02)
+# ---------------------------------------------------------------------------
+# The named operations above cannot state "(1 + 2) / 2", "2^3 - 2 - 2" or
+# "sqrt(1/12) * 0.05". In the G4 frozen run every "the text's arithmetic is
+# wrong" confirmation on the dev items was such a calculation squeezed into a
+# named operation (sum instead of mean, the exponent read as an operand) --
+# the text was right each time. An expression claim states the calculation
+# the text actually writes.
+#
+# This is still not an evaluator of arbitrary formulas, and it never calls
+# ``eval``: the expression is parsed with ``ast`` and only the nodes below are
+# interpreted -- number constants, the variables ``x0``, ``x1``, ... (the
+# claim's operands, in order), ``+ - * / **``, unary ``+``/``-``, parentheses
+# and ``sqrt(...)``. Every value is a float, so ``**`` cannot build a huge
+# integer; an overflow or a complex result is an error, like a division by
+# zero.
+#
+# The operation string of such a claim is ``"expr:" + expression`` (for
+# example ``"expr:(x0 + x1) / x2"``), so every place that passes a claim's
+# ``operation`` through (constraints, evidence, reports) carries the
+# expression without a new field.
+
+import ast as _ast
+
+EXPRESSION_PREFIX = "expr:"
+MAX_EXPRESSION_LENGTH = 300
+MAX_EXPRESSION_NODES = 80
+_VARIABLE = re.compile(r"^x(0|[1-9]\d{0,2})$")
+_BINARY = {
+    _ast.Add: lambda a, b: a + b,
+    _ast.Sub: lambda a, b: a - b,
+    _ast.Mult: lambda a, b: a * b,
+    _ast.Div: lambda a, b: a / b,
+    _ast.Pow: lambda a, b: a ** b,
+}
+
+
+def _expression_tree(expression: str) -> _ast.AST:
+    if not isinstance(expression, str) or not expression.strip():
+        raise ValueError("the expression is empty")
+    if len(expression) > MAX_EXPRESSION_LENGTH:
+        raise ValueError(f"the expression is longer than {MAX_EXPRESSION_LENGTH} characters")
+    try:
+        tree = _ast.parse(expression.strip(), mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"the expression does not parse ({exc.msg})") from exc
+    nodes = list(_ast.walk(tree))
+    if len(nodes) > MAX_EXPRESSION_NODES:
+        raise ValueError(f"the expression has more than {MAX_EXPRESSION_NODES} parts")
+    for node in nodes:
+        if isinstance(node, (_ast.Expression, _ast.Load)) or type(node) in _BINARY:
+            continue
+        if isinstance(node, (_ast.BinOp, _ast.UnaryOp, _ast.UAdd, _ast.USub)):
+            if isinstance(node, _ast.BinOp) and type(node.op) not in _BINARY:
+                raise ValueError("only + - * / ** are allowed")
+            continue
+        if isinstance(node, _ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError(f"{node.value!r} is not a number")
+            continue
+        if isinstance(node, _ast.Name):
+            if node.id != "sqrt" and not _VARIABLE.match(node.id):
+                raise ValueError(f"unknown name {node.id!r}: use x0, x1, ... for the operands")
+            continue
+        if isinstance(node, _ast.Call):
+            if not (isinstance(node.func, _ast.Name) and node.func.id == "sqrt" and len(node.args) == 1
+                    and not node.keywords):
+                raise ValueError("the only function is sqrt(one argument)")
+            continue
+        raise ValueError(f"{type(node).__name__} is not allowed in an expression")
+    for node in nodes:
+        if isinstance(node, _ast.Name) and node.id == "sqrt":
+            parent_ok = any(isinstance(n, _ast.Call) and n.func is node for n in nodes)
+            if not parent_ok:
+                raise ValueError("sqrt must be called: sqrt(...)")
+    return tree
+
+
+def expression_variables(expression: str) -> List[int]:
+    """The operand indices an expression uses, sorted, without repeats."""
+    tree = _expression_tree(expression)
+    return sorted({
+        int(node.id[1:]) for node in _ast.walk(tree)
+        if isinstance(node, _ast.Name) and node.id != "sqrt"
+    })
+
+
+def evaluate_expression(expression: str, operands: List[float]) -> float:
+    """The value of ``expression`` with ``x<i>`` = ``operands[i]``. Raises
+    ``ValueError`` for a malformed expression, a variable without an operand,
+    or a result that is not a finite real number (also ``ZeroDivisionError``
+    / ``OverflowError`` turned into ``ValueError``)."""
+    tree = _expression_tree(expression)
+
+    def value(node: _ast.AST) -> float:
+        if isinstance(node, _ast.Expression):
+            return value(node.body)
+        if isinstance(node, _ast.Constant):
+            return float(node.value)
+        if isinstance(node, _ast.Name):
+            index = int(node.id[1:])
+            if index >= len(operands):
+                raise ValueError(f"{node.id} has no operand ({len(operands)} given)")
+            return float(operands[index])
+        if isinstance(node, _ast.UnaryOp):
+            inner = value(node.operand)
+            return -inner if isinstance(node.op, _ast.USub) else inner
+        if isinstance(node, _ast.BinOp):
+            return _BINARY[type(node.op)](value(node.left), value(node.right))
+        if isinstance(node, _ast.Call):
+            inner = value(node.args[0])
+            if inner < 0:
+                raise ValueError("sqrt of a negative number")
+            return math.sqrt(inner)
+        raise ValueError(f"{type(node).__name__} is not allowed in an expression")
+
+    try:
+        result = value(tree)
+    except (ZeroDivisionError, OverflowError, TypeError) as exc:
+        # TypeError: a negative base with a fractional exponent gives a
+        # complex number, which sqrt's comparison then rejects
+        raise ValueError(f"the expression is not a finite real number ({exc})") from exc
+    if isinstance(result, complex) or not math.isfinite(result):
+        raise ValueError("the expression is not a finite real number")
+    return float(result)
+
+
+def is_expression_operation(operation: Any) -> bool:
+    return isinstance(operation, str) and operation.startswith(EXPRESSION_PREFIX)
+
+
+def is_supported_operation(operation: Any) -> bool:
+    """A named operation, or a well-formed ``expr:`` expression."""
+    if is_expression_operation(operation):
+        try:
+            _expression_tree(operation[len(EXPRESSION_PREFIX):])
+        except ValueError:
+            return False
+        return True
+    return isinstance(operation, str) and operation in RECOMPUTE_OPERATIONS
+
+
+def operation_arity(operation: str) -> Optional[int]:
+    """Like ``RECOMPUTE_OPERATION_ARITY``; an expression takes exactly as
+    many operands as the variables it uses (``x0``..``x<k-1>``, all used)."""
+    if is_expression_operation(operation):
+        used = expression_variables(operation[len(EXPRESSION_PREFIX):])
+        return len(used)
+    return RECOMPUTE_OPERATION_ARITY[operation]
+
+
+def compute_operation(operation: str, operands: List[float]) -> float:
+    """The one entry point for recomputing a claim, named or expression."""
+    if is_expression_operation(operation):
+        expression = operation[len(EXPRESSION_PREFIX):]
+        used = expression_variables(expression)
+        if used != list(range(len(operands))):
+            raise ValueError(
+                f"the expression must use x0..x{len(operands) - 1} for its {len(operands)} operand(s), uses "
+                f"{['x%d' % i for i in used]}"
+            )
+        return evaluate_expression(expression, operands)
+    return float(RECOMPUTE_OPERATIONS[operation](list(operands)))

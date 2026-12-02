@@ -217,11 +217,16 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
         # extract mode (2026-11-27): one record per block per extraction attempt
         "extraction_passes": 0, "extraction_passes_clean": 0, "extraction_rejected_claims": 0,
         "extraction_rejection_reasons": {}, "blocks_extraction_failed": 0, "blocks_extracted": 0,
-        # extract-mode math repair (2026-11-27, decision (a)): re-declaration only
+        # extract-mode math repair (2026-11-27, decision (a)): re-declaration only -- older runs
         "claim_redeclare_accepted": 0, "claim_redeclare_refused": 0, "claim_redeclare_text_error_confirmed": 0,
-        # the problem decision (a) is meant to stop: a math repair that changed the text.
-        # Should stay 0 in extract mode; the user asked to be told if it recurs.
+        # extract-mode math repair (2026-12-02): independent recheck, outcome -> count
+        # (misread, text_error_fixed, not_a_calculation, sign_in_words, disagreement, refused)
+        "claim_recheck_outcomes": {},
+        # a math repair that changed the text. Since 2026-12-02 only a recheck
+        # whose two readings agree (text_error_fixed) may do it; every other
+        # change is the pilot-f problem and must stay 0.
         "math_repairs_changing_text": 0,
+        "math_repairs_changing_text_unconfirmed": 0,
     }
     operations: Counter = Counter()
     reasons: Counter = Counter()
@@ -273,6 +278,15 @@ def analyze_run(project_dir: Path) -> Dict[str, Any]:
             declaration["claim_repair_accepted" if record.get("rendered") else "claim_repair_refused"] += 1
             if record.get("rendered") and record.get("rendered_content") != record.get("original_content"):
                 declaration["math_repairs_changing_text"] += 1
+            continue
+        if phase == "claim_recheck":
+            message = str(((record.get("errors") or [{}])[0]).get("message", ""))
+            outcome = message[1:message.index("]")] if message.startswith("[") and "]" in message else "unknown"
+            declaration["claim_recheck_outcomes"][outcome] = declaration["claim_recheck_outcomes"].get(outcome, 0) + 1
+            if record.get("rendered_content") not in (None, record.get("original_content")):
+                declaration["math_repairs_changing_text"] += 1
+                if outcome != "text_error_fixed":
+                    declaration["math_repairs_changing_text_unconfirmed"] += 1
             continue
         if phase == "claim_redeclare":
             if record.get("rendered"):
@@ -709,6 +723,8 @@ def run_source_change_experiment(pipeline, *, repair: bool = False, inject: str 
             "mismatch_detected": any(e.outcome.value == "fail" for e in rechecks),
             "shared_value": {"pass": final.shared_value_pass, "fail": final.shared_value_fail, "unknown": final.shared_value_unknown},
             "unresolved_kinds": dict(Counter(u.kind for u in final.unresolved)),
+            "out_of_scope_kinds": dict(Counter(u.kind for u in final.out_of_scope)),
+            "status": final.status,
         },
     }
 
@@ -794,6 +810,10 @@ def summarize_arms(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             "claim_redeclare_refused": total("claim_redeclare_refused"),
             "claim_redeclare_text_error_confirmed": total("claim_redeclare_text_error_confirmed"),
             "math_repairs_changing_text": total("math_repairs_changing_text"),
+            "math_repairs_changing_text_unconfirmed": total("math_repairs_changing_text_unconfirmed"),
+            "claim_recheck_outcomes": dict(sum(
+                (Counter(r.get("declaration", {}).get("claim_recheck_outcomes", {})) for r in runs), Counter()
+            )),
             "extraction_passes": total("extraction_passes"),
             "extraction_passes_clean": total("extraction_passes_clean"),
             "extraction_rejected_claims": total("extraction_rejected_claims"),
