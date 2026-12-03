@@ -1082,6 +1082,7 @@ class TextAgent:
         llm_client: Optional[LLMClient] = None,
         enabled_validators: Optional[Dict[str, bool]] = None,
         calc_declaration_mode: str = "inline",
+        extract_calculations: bool = True,
     ) -> None:
         if calc_declaration_mode not in CALC_DECLARATION_MODES:
             raise ValueError(
@@ -1091,6 +1092,12 @@ class TextAgent:
         #: "extract": the writer writes plain text and a separate call
         #: declares the calculations (user decision 2026-11-27).
         self.calc_declaration_mode = calc_declaration_mode
+        #: Extract mode only: whether the extraction call runs after a
+        #: section is accepted. Its claims exist only for the math verifier,
+        #: so a run with the math verifier off sets this False (2026-12-03,
+        #: no-verifier condition) instead of paying for an unused LLM call.
+        #: The writer prompt is the same either way.
+        self.extract_calculations = extract_calculations
         self.llm = llm_client or LLMClient()
         unknown = set(enabled_validators or {}) - set(DEFAULT_ENABLED_VALIDATORS)
         if unknown:
@@ -1976,7 +1983,7 @@ class TextAgent:
 
             if not pending_ids:
                 ordered_blocks = [accepted[block.id] for block in layout_blocks]
-                if self.calc_declaration_mode == "extract":
+                if self.calc_declaration_mode == "extract" and self.extract_calculations:
                     self._extract_calculations(
                         node_id, [b for b in ordered_blocks if b.block_id in fresh_ids], sections_dir, usage_sink,
                     )

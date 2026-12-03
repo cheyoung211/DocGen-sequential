@@ -190,6 +190,30 @@ class ExtractModeTextAgentTest(unittest.TestCase):
             self.assertNotIn("math_claims", EXTRACT_MODE_SYSTEM_PROMPT)
             self.assertIn("[[calc:", SYSTEM_PROMPT)  # inline mode unchanged
 
+    def test_with_extraction_off_the_writer_runs_alone(self) -> None:
+        """2026-12-03: the math verifier off (no-verifier condition) also
+        skips the extraction call -- its claims are that verifier's input."""
+        with tempfile.TemporaryDirectory() as tmp:
+            h = _extract_harness(tmp, [_response(_block("b1", _PILOT_TEXT))])
+            h.text_agent.extract_calculations = False
+            h.draft("sec")
+            saved = _saved(tmp)["b1"]
+            self.assertEqual(saved["content"], _PILOT_TEXT)
+            self.assertEqual(saved["math_claims"], [])
+            self.assertNotIn("math_extraction", saved["metadata"])
+            self.assertEqual(h.text_agent.llm.systems, [EXTRACT_MODE_SYSTEM_PROMPT])
+
+    def test_the_pipeline_ties_extraction_to_the_math_verifier(self) -> None:
+        import run_full_pipeline as rfp
+
+        for enabled in (True, False):
+            pipeline = rfp.DocGenPipeline(
+                planner_model="qwen3.6-35b-a3b", text_model="qwen3.6-35b-a3b", image_model="none",
+                integrator_model="qwen3.6-35b-a3b", output_dir=tempfile.gettempdir(),
+                math_verification_enabled=enabled,
+            )
+            self.assertEqual(pipeline.text_agent.extract_calculations, enabled)
+
     def test_a_refused_answer_is_fed_back_and_the_corrected_one_accepted(self) -> None:
         wrong = [_PILOT_SPECS[0], dict(_PILOT_SPECS[1], operands=[_PILOT_SPECS[1]["operands"][0]])]
         with tempfile.TemporaryDirectory() as tmp:

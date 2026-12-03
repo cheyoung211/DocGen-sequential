@@ -659,6 +659,8 @@ class DocGenPipeline:
                 llm_client=get_client(clients, text_model, seed=seed),
                 enabled_validators=text_agent_enabled_validators,
                 calc_declaration_mode=calc_declaration_mode,
+                # the extracted claims are only the math verifier's input
+                extract_calculations=math_verification_enabled,
             ),
             'assembler': LatexAssembler(
                 llm_client=get_client(clients, integrator_model, seed=seed),
