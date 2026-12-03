@@ -188,6 +188,23 @@ class CalcDeclarationModeMetadataTest(unittest.TestCase):
         self.assertEqual(rfp._text_agent_prompt_hash("inline"), rfp._text_agent_prompt_hash())
         self.assertNotEqual(rfp._text_agent_prompt_hash("extract"), rfp._text_agent_prompt_hash("inline"))
 
+    def test_the_extract_hash_covers_every_prompt_of_the_mode(self) -> None:
+        """2026-12-03: the claim recheck's prompts are part of it too."""
+        from unittest import mock
+
+        from src.agents import text_agent
+
+        names = ["EXTRACT_MODE_SYSTEM_PROMPT", "CALC_EXTRACTION_SYSTEM_PROMPT", "CALC_RECHECK_SYSTEM_PROMPT", "CALC_RECHECK_GUIDE"]
+        rfp._text_agent_prompt_hash.cache_clear()
+        before = rfp._text_agent_prompt_hash("extract")
+        try:
+            for name in names:
+                with mock.patch.object(text_agent, name, getattr(text_agent, name) + " changed"):
+                    rfp._text_agent_prompt_hash.cache_clear()
+                    self.assertNotEqual(rfp._text_agent_prompt_hash("extract"), before, name)
+        finally:
+            rfp._text_agent_prompt_hash.cache_clear()
+
     def test_the_run_result_records_the_mode_and_its_hash(self) -> None:
         result = rfp._build_run_result(
             request_id="test_run_mode", status="success", error=None,

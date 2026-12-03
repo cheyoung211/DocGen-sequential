@@ -134,10 +134,18 @@ def _text_agent_prompt_hash(calc_declaration_mode: str = "inline") -> str:
     if calc_declaration_mode == "extract":
         # the writer prompt of this mode, plus the extractor's own prompt
         # template (its per-call text depends on the blocks, like the writer's)
-        from src.agents.text_agent import CALC_EXTRACTION_SYSTEM_PROMPT, EXTRACT_MODE_SYSTEM_PROMPT, TextAgent
+        # and the claim recheck's prompts (2026-12-03: added with the G4
+        # refreeze -- the recheck, dddabc6, is an LLM call of this mode too)
+        from src.agents import text_agent
 
-        template = TextAgent._calc_extraction_prompt([], {})
-        material = EXTRACT_MODE_SYSTEM_PROMPT + "\n\x00" + CALC_EXTRACTION_SYSTEM_PROMPT + "\n\x00" + template
+        template = text_agent.TextAgent._calc_extraction_prompt([], {})
+        material = "\n\x00".join([
+            text_agent.EXTRACT_MODE_SYSTEM_PROMPT,
+            text_agent.CALC_EXTRACTION_SYSTEM_PROMPT,
+            template,
+            text_agent.CALC_RECHECK_SYSTEM_PROMPT,
+            text_agent.CALC_RECHECK_GUIDE,
+        ])
         return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
     return hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16]
 
