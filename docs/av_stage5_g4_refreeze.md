@@ -83,6 +83,108 @@ done
   - 이전 표본에는 dev 항목이 4개 있었다: D006 math_discrete_mathematics_0037, D010 math_discrete_mathematics_0004, D012 stats_ml_bias_variance_tradeoff_0015, D013 sci_eng_computer_science_0029.
   - dev를 빼고 뽑을지는 사용자가 정한다(G3는 사용자 관리).
 
-## 6. 결과
+## 6. 결과 (`outputs/g4_refreeze_12031059`, 2026-12-03 10:59–12:48)
 
-(실행 뒤 기록)
+- 160개 모두 실행했다.
+- run 기록 160개 모두 `code_commit=5186f78`, `git_dirty=False`, `rubric_version=av_rubric_v1`이다.
+- `math_verification.json`이 있는 153개 모두 `checked_artifact_versions`·`dependency_mapping`을 가진다.
+
+### 6.1 완주
+
+| 난이도 | PDF (이전 G4) |
+|---|---|
+| basic | 37/40 (39) |
+| intermediate | 38/40 (38) |
+| advanced | 35/40 (35) |
+| extreme | 36/40 (33) |
+| 합계 | **146/160 (91.3%)** (145) |
+
+- **항목별 비교:** 이전에 실패했다가 이번에 PDF가 나온 항목이 13개, 반대가 12개다. 순증 1개는 run 간 변동 범위 안이다.
+  - 이전 G4에서 표 `$` 누락으로 실패한 3개(stats_ml_descriptive_statistics_0002, stats_ml_hypothesis_testing_0025, math_calculus_0015)는 모두 PDF가 나왔다.
+
+| 실패 원인 | 건수 |
+|---|---|
+| 컴파일: `Missing $` -- 산문에 돈을 `$10`, `$1,000,000`처럼 씀 | 4 |
+| 컴파일: composer가 `align*`에 `\label`을 넣음 (`Multiple \label's`) | 1 |
+| 컴파일: 한 페이지보다 긴 사례 박스(minipage+tcolorbox)에서 tectonic 중단 | 1 |
+| 초안 실패 (9회 모두 같은 검사): 표 열 수 | 2 |
+| 초안 실패: `\times`/`\approx`가 `$` 밖 (기존 명령 검사) | 2 |
+| 초안 실패: 빈 기호표 | 2 |
+| Planner 스키마 오류 (`blueprint` 누락) | 1 |
+| Pre-compile 미정의 label (`thm:blo_thm_mult`) | 1 |
+
+- **표 `$` 누락은 0건이다.** 이전 G4에서는 4건이었다.
+  - 최종 표에서 math mode 밖에 남은 셀: 17 → 0.
+  - 새 표 검사가 시도를 거부한 것은 1회, 마지막 시도에서 감싼 셀은 0개다.
+  - 초안 실패 6건의 시도 이력에는 새 표 검사가 한 번도 나오지 않는다.
+- **새 `Missing $` 4건은 다른 원인이다.** 산문에 돈을 달러 기호로 썼다.
+  - prompt는 금액을 단어로 쓰라고 하지만 이를 잡는 검사는 없다.
+  - 최종 본문에서 돈을 `$`로 쓴 문서는 이전 G4 7개(블록 10개), 이번 13개(블록 18개)다. 13개 중 4개는 컴파일에 실패했고, 9개는 컴파일됐다. 컴파일된 9개에서는 두 `$` 사이의 문장이 수식으로 조판되었을 것이다.
+  - 이번에 넣은 "수식은 `$...$` 안에" 규칙이 영향을 주었을 수 있다. 하지만 7 대 13은 run 간 변동과 구분되지 않는다.
+
+### 6.2 escape 손상
+
+- 최종 섹션 `.tex`의 "탭 + 글자": 213곳 → 0곳.
+
+### 6.3 계산 검증 (PDF 문서)
+
+| | 이전 G4 (145) | 이번 (146) |
+|---|---|---|
+| claim | 1088 | 879 |
+| PASS / FAIL / UNKNOWN | 725 / 363 / 0 | 755 / 117 / 7 |
+| 수리 시도 / 적용 | 308 / 36 | 423 / 275 |
+| 요약 status | `verified` 4 (이전 정의) | `verified` 75, `unresolved` 41, `nothing_checked` 30 |
+
+- **재확인 결과:** misread 121, not_a_calculation 81, symbolic_context 54, text_error_fixed 16(PDF가 없는 문서까지 포함하면 17).
+- **범위 밖 항목:** claims_not_checkable 285, reuse_not_numeric 194, claim_out_of_scope 135, shared_value_not_checked 90.
+
+### 6.4 본문 수정(`text_error_fixed`) 17건 판정
+
+실제 run에서 처음으로 본문 숫자 수정이 일어났다. 17건 모두 원문과 대조했다.
+
+| 판정 | 건수 | 내용 |
+|---|---|---|
+| 맞는 수정 | 5 | 반올림 마지막 자리 3 (−2.662→−2.661, 167460→167455, 0.08755→0.08756); 10배 오류 1 (5.323→53.229); 분모 합 오류 1 (5.6155→4.6155) |
+| 손상 | 12 | 아래 |
+
+**맞는 수정 중 1건의 문제:** 5.6155→4.6155(stats_ml_descriptive_statistics_0039)는 실제 오류를 고쳤다. 그런데 바로 뒤의 `\frac{16.15}{5.6155} ≈ 2.876`과 이후 반복 계산은 원래 값으로 남아, 식이 서로 어긋난다.
+
+**손상 12건 (8개 문서, PDF가 나온 문서는 7개):**
+- **분수 안의 숫자를 계산 결과로 읽음 (8건)**
+  - math_probability_theory_0020: `\frac{10 \times 9}{2 \times 1}` → `2 \times 8`
+  - math_probability_theory_0023: `\frac{49}{4}` → `\frac{12}{4}`
+  - sci_eng_physics_0038: `\ln \frac{1}{2}` → `\ln \frac{0}{2}`
+  - stats_ml_probability_distributions_0038: 맞는 식 `1/4 + 1/12 = 3/12 + 1/12 = 4/12 = 1/3`이 연쇄 5건의 수정 끝에 `1/4 + 0/12 = 1/12 + 1/12 = 2/12 = 1/3`이 되었다.
+- **계산 결과가 아닌 숫자 (3건)**
+  - fin_econ_corporate_financial_analysis_0039: 관용 표현 "1 + 1 = 3"을 2로 바꿨다. 이 문서는 컴파일에 실패했다.
+  - fin_econ_risk_analysis_0022: 자본 대비 손실률 25%를 노출액 대비 50%로 바꿨다. 자본은 본문에 없다.
+  - fin_econ_risk_analysis_0040: 원문의 단위 오류(166.67%를 16.67%로 씀)를 다른 오류(16.33 → 1.63 percent)로 바꿨다.
+- **표 셀 (1건)**
+  - stats_ml_experimental_design_0037: bandit 표에서 B를 고르지 않은 회차의 $\hat{\mu}_B$ 0.7을 0.8로 바꿨다.
+
+**원인:**
+- 수정 조건은 "실패한 claim의 계산값과 독립 재확인의 식이 일치"였다.
+- 그런데 두 읽기는 같은 모델이 같은 숫자 표시(분수의 분자·분모, 계승의 일부)를 같은 방식으로 잘못 읽는다. 그래서 일치가 정답의 근거가 되지 못한다.
+- `symbolic_context` 가드는 숫자 사이의 수식 문자만 보므로 `\frac{49}{4}` 같은 순수 숫자 분수를 막지 못한다.
+- dev pilot 2–3에서는 본문 수정이 0건이었다. 160개 규모에서 처음 드러났다.
+
+**수정 정밀도:** 5/17(29%). PDF가 나온 문서 7개에 pipeline이 만든 계산 오류가 들어 있다. 이 문서들은 평가 rubric의 REPAIR-DMG 대상이다.
+
+### 6.5 그 밖
+
+- **인용 의무:** 109건 중 PASS 102, FAIL 2. 인용 수리는 11회 시도해 11회 모두 적용됐다.
+- **controller 첫 episode 종료:**
+  - `resolved` 92, `unresolved_remaining` 41
+  - 새 종료 사유 `repeated_action_detected` 13
+  - 이전 G4는 59 / 86이었다.
+- **`markdown_structure`:** 블록을 돌려보낸 횟수 40회, 그대로 둔 블록 1개.
+- **길이:**
+  - 최대 초과 44/146(30%, 이전 38%), 최소 미달 1/146.
+  - 중앙값: basic 2048, intermediate 3639, advanced 5828, extreme 7310.
+- **비용:** 문서당 토큰 중앙값 80k(이전 72k), 시간 중앙값 262초(이전 244초). 전체 실행 1시간 49분.
+
+### 6.6 결정 필요
+
+- **본문 숫자 수정:** 정밀도 29%로 맞게 고친 것보다 망가뜨린 것이 많다. 이 run을 그대로 고정본으로 쓸지, 수정 경로를 바꾼 뒤 다시 고정할지 정해야 한다.
+- **산문의 돈 `$`:** 검사를 넣을지 정해야 한다.
+- **평가 표본:** 위 결정 뒤에 뽑는다(§5).
