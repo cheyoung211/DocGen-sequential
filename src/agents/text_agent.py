@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import ValidationError
 
@@ -14,6 +15,9 @@ from scripts.llm_client import LLMClient
 from src.agents.latex_assembler import (
     ENVIRONMENT_TOKEN,
     MARKDOWN_STRUCTURE_MAX_RETRIES,
+    RAW_ARGUMENT_COMMANDS,
+    TABLE_RULE_COMMANDS,
+    iter_latex_tables,
     describe_markdown_structure,
     equation_body_problem,
     convert_markdown_emphasis,
@@ -262,6 +266,211 @@ def _validate_bare_math_commands(content: str, block_id: Optional[str]) -> None:
         )
 
 
+# --- Math outside math mode in a LaTeX table (2026-12-03) --------------------
+# Since c35e04f the writer writes tables as LaTeX tabularx fragments, and the
+# composer uses a LaTeX table exactly as written. (A Markdown pipe table went
+# through _sanitize_prose, which turned a bare '_' into a printed underscore.)
+# A symbol cell written without '$' -- "x_i", "s^2", "p_{(i)}", "f^{(n)}(a)"
+# -- stops the compile with "Missing $ inserted", reported at the table's
+# \end{tabularx} line, not at the cell. 4 of the 5 "Missing $" failures in
+# the G4 run (145 documents) and 1 in the 12-document dev pilot were this,
+# all in a notation table's symbol column. The compile repair did not fix
+# them: the message named no cell, and the model wrote the same table again.
+# _validate_bare_math_commands leaves '_'/'^' alone on purpose (prose gets
+# them escaped), so nothing caught it before the compile.
+#
+# find_table_math_outside_math_mode reads every cell of every tabular/
+# tabularx/longtable with its own math-mode tracking (a '&' or '\\' inside
+# $...$ -- a matrix -- does not end a cell) and reports:
+# - '_'/'^' or a math-only command outside math: breaks the compile;
+# - a bare symbol ("n", "f(x)", "x1") in a notation_table's first column:
+#   compiles, but prints in the text font instead of as math.
+# `array` is not read: it is a math-mode environment.
+
+_TEXT_MODE_TABLES = frozenset({"tabular", "tabular*", "tabularx", "longtable"})
+#: A column spec that typesets its cells in math mode itself (">{$}c<{$}").
+_MATH_MODE_COLUMN_SPEC = re.compile(r"[<>]\s*\{\s*(?:\$|\\\(|\\\)|\\ensuremath)")
+#: Commands whose argument is a key or a URL, never typeset text or math.
+_TABLE_RAW_ARGUMENT_COMMANDS = frozenset(RAW_ARGUMENT_COMMANDS) | {"url", "href", "cite", "citep", "citet"}
+_LEADING_TABLE_RULES = re.compile(r"(?:\s+|" + TABLE_RULE_COMMANDS.pattern + r")*")
+#: One letter, then digits or primes, then an optional argument list:
+#: "n", "x1", "f'", "f(x)", "P(A)". Words and acronyms ("Mean", "WACC")
+#: are terms, not symbols, and are not matched.
+_BARE_SYMBOL_CELL = re.compile(r"[A-Za-z](?:[0-9]+|'+)?(?:\([A-Za-z0-9, ]*\))?")
+#: A cell holding one of these cannot be wrapped in $...$ as a whole: their
+#: argument is text again, where '_' and '^' still break.
+_TEXT_MODE_COMMAND = re.compile(r"\\(?:text[A-Za-z]*|emph|mbox|makebox|hbox|multicolumn|multirow)(?![A-Za-z])")
+BARE_SYMBOL = "bare symbol"
+_TABLE_LAYOUT_KINDS = frozenset({LayoutBlockKind.TABLE, LayoutBlockKind.NOTATION_TABLE, LayoutBlockKind.COMPARISON})
+
+
+@dataclass(frozen=True)
+class TableMathFinding:
+    """One table cell with math outside math mode.
+
+    ``row``/``column`` are 1-based within the table (the header row is row
+    1). ``problems`` names what is outside math: "_", "^", a math-only
+    command such as "\\mu", or ``BARE_SYMBOL``. ``start``/``end`` delimit
+    the cell text (without surrounding spaces and leading table rules) in
+    the block content.
+    """
+
+    row: int
+    column: int
+    cell: str
+    problems: Tuple[str, ...]
+    start: int
+    end: int
+
+    @property
+    def breaks_compile(self) -> bool:
+        return any(problem != BARE_SYMBOL for problem in self.problems)
+
+    @property
+    def wrapped(self) -> Optional[str]:
+        """``$cell$`` when the whole cell is one math expression -- no math
+        delimiter, no text-mode command, no word of two or more letters
+        outside a command name -- else None (a cell that mixes words and
+        math needs a writer to say where the math starts)."""
+        cell = self.cell
+        if not cell or "$" in cell or "\\(" in cell or "\\[" in cell or _TEXT_MODE_COMMAND.search(cell):
+            return None
+        if re.search(r"[A-Za-z]{2,}", re.sub(r"\\[A-Za-z]+", " ", cell)):
+            return None
+        return f"${cell}$"
+
+
+def find_table_math_outside_math_mode(content: str, block_kind: str) -> List[TableMathFinding]:
+    """Every cell of the LaTeX tables in ``content`` with math outside math
+    mode (see the comment above). ``block_kind`` is the layout kind's value;
+    the bare-symbol rule applies to the first column of a "notation_table"."""
+    findings: List[TableMathFinding] = []
+    for name, spec, body_start, body_end in iter_latex_tables(content):
+        if name not in _TEXT_MODE_TABLES or _MATH_MODE_COLUMN_SPEC.search(spec):
+            continue
+        findings.extend(
+            _scan_table_cells(content, body_start, body_end, symbol_column=block_kind == "notation_table")
+        )
+    return findings
+
+
+def _scan_table_cells(content: str, start: int, end: int, symbol_column: bool) -> List[TableMathFinding]:
+    findings: List[TableMathFinding] = []
+    row = 1
+    column = 1
+    cell_start = start
+    problems: List[str] = []
+    in_math = False
+
+    def close_cell(cell_end: int) -> None:
+        lead = _LEADING_TABLE_RULES.match(content, cell_start, cell_end)
+        text_start = lead.end() if lead else cell_start
+        cell = content[text_start:cell_end].strip()
+        if not cell:
+            return
+        found = list(dict.fromkeys(problems))
+        if not found and symbol_column and column == 1 and _BARE_SYMBOL_CELL.fullmatch(cell):
+            found = [BARE_SYMBOL]
+        if found:
+            cell_offset = content.index(cell, text_start, cell_end)
+            findings.append(
+                TableMathFinding(row, column, cell, tuple(found), cell_offset, cell_offset + len(cell))
+            )
+
+    index = start
+    while index < end:
+        char = content[index]
+        if char == "\\" and index + 1 < end:
+            following = content[index + 1]
+            if following == "\\" and not in_math:
+                # end of a row, with an optional "[2pt]" spacing argument
+                close_cell(index)
+                row += 1
+                column = 1
+                index += 2
+                after = index
+                while after < end and content[after].isspace():
+                    after += 1
+                if after < end and content[after] == "[":
+                    close = content.find("]", after, end)
+                    if close != -1:
+                        index = close + 1
+                cell_start = index
+                problems = []
+                continue
+            if following.isalpha():
+                stop = index + 2
+                while stop < end and content[stop].isalpha():
+                    stop += 1
+                command = content[index + 1 : stop]
+                if not in_math and command in MATH_ONLY_COMMANDS:
+                    problems.append(f"\\{command}")
+                index = stop
+                if command in _TABLE_RAW_ARGUMENT_COMMANDS:
+                    while index < end and content[index].isspace():
+                        index += 1
+                    if index < end and content[index] == "{":
+                        close = content.find("}", index, end)
+                        if close != -1:
+                            index = close + 1
+                continue
+            pair = content[index : index + 2]
+            if pair in (r"\(", r"\["):
+                in_math = True
+            elif pair in (r"\)", r"\]"):
+                in_math = False
+            index += 2
+            continue
+        if char == "$":
+            in_math = not in_math
+            index += 2 if content.startswith("$$", index) else 1
+            continue
+        if not in_math:
+            if char == "&":
+                close_cell(index)
+                column += 1
+                index += 1
+                cell_start = index
+                problems = []
+                continue
+            if char in "_^":
+                problems.append(char)
+        index += 1
+    close_cell(end)
+    return findings
+
+
+def describe_table_math_findings(block_id: Optional[str], findings: List[TableMathFinding]) -> str:
+    """The retry message: every offending cell, each with its fix."""
+    parts = []
+    for finding in findings:
+        where = f"row {finding.row}, column {finding.column}: '{finding.cell[:80]}'"
+        if finding.wrapped is not None:
+            parts.append(f"{where} -> '{finding.wrapped}'")
+        else:
+            parts.append(
+                f"{where} has {', '.join(finding.problems)} outside math -> put the symbol or "
+                "formula inside '$...$' (a literal underscore in a word is '\\_')"
+            )
+    return (
+        f"Block '{block_id}' has math outside '$...$' in its table. The table is compiled "
+        "exactly as written: a '_' or '^' outside '$...$' stops the whole document from "
+        "compiling, and a symbol outside '$...$' prints in the text font. Fix these cells: "
+        + "; ".join(parts)
+        + ". Write every symbol or formula in a cell inside '$...$', even a single letter."
+    )
+
+
+def wrap_table_math_cells(content: str, findings: List[TableMathFinding]) -> Tuple[str, List[TableMathFinding]]:
+    """Wrap each finding whose whole cell is one math expression
+    (``TableMathFinding.wrapped``) in ``$...$``. Returns the new content and
+    the findings that were wrapped."""
+    wrapped = [finding for finding in findings if finding.wrapped is not None]
+    for finding in sorted(wrapped, key=lambda f: f.start, reverse=True):
+        content = content[: finding.start] + finding.wrapped + content[finding.end :]
+    return content, wrapped
+
+
 # table_columns (above) only checks a table's *internal* correctness (every
 # row has the header's column count) once it's already recognized as a
 # table -- it silently no-ops on content that isn't table-shaped at all
@@ -426,7 +635,8 @@ REMEDIATION_HINTS: Dict[str, str] = {
     "bare_math_notation": (
         "Wrap the math command(s) named in the error -- and the full expression "
         "they belong to -- in '$...$' (for example '$\\epsilon > 0$', not "
-        "'\\epsilon > 0')."
+        "'\\epsilon > 0'). For a table cell named in the error, write it as the "
+        "error shows (for example '$x_i$', not 'x_i'); keep every other cell as it is."
     ),
     "compile_error": (
         "This exact block failed to compile as LaTeX with the error shown above. "
@@ -457,6 +667,10 @@ Generate content for exactly the requested layout blocks.
   It is NOT plain text, and it is NOT Markdown. Markdown syntax is not
   interpreted: it is printed literally into the PDF. For example, lines that
   start with "- " are joined into one paragraph with visible hyphens.
+- A symbol or formula is math wherever it appears -- in a sentence, a list
+  item or a table cell -- and math is written inside `$...$`, even a single
+  letter: `$n$`, `$x_i$`, `$s^2$`. Outside `$...$` a `_` or `^` stops the
+  whole document from compiling.
 - Write every structure in its LaTeX form (Markdown form => LaTeX form):
   bulleted lines starting with "- ", "* " or "+ "  =>  \begin{itemize} \item ... \item ... \end{itemize}
   numbered lines starting with "1. ", "2) " or "(a) "  =>  \begin{enumerate} \item ... \item ... \end{enumerate}
@@ -515,7 +729,8 @@ Generate content for exactly the requested layout blocks.
   optionally followed by prose. No box or layout environments.
 - table, notation_table: one `tabularx` (or `tabular`) table fragment (see
   <LaTeX tables>), or a complete table returned by a data tool. No `table`
-  float, caption or label: the Composer adds them.
+  float, caption or label: the Composer adds them. In a notation_table, every
+  cell of the symbol column is math: `$n$`, `$x_i$`, `$\bar{x}$`, `$f(x)$`.
 - theorem: the statement only; no theorem environment or label. May contain
   an `enumerate` list of conditions.
 - proof_sketch: the proof steps only; no proof environment. May contain an
@@ -542,8 +757,14 @@ Generate content for exactly the requested layout blocks.
   2 columns: `@{}lX@{}`; 3 columns: `@{}lXX@{}`; 4 columns: `@{}lXXX@{}`;
   5 columns: `@{}lXXXX@{}`. EVERY row (the header row too) has exactly that
   many cells: (number of columns - 1) `&` separators, then `\\` at the end.
-- Escape LaTeX special characters in cell text: `\%`, `\&`, `\_`, `\#`. A
-  bare `%` comments out the rest of the row, and a bare `&` adds a column.
+- The table is compiled exactly as you write it: nothing in it is escaped or
+  converted for you. Write every symbol or formula in a cell inside `$...$`,
+  in every row and even a single letter (wrong: `x_i & the $i$-th value`,
+  `n & sample size`; right: `$x_i$ & the $i$-th value`, `$n$ & sample size`).
+  A `_` or `^` outside `$...$` stops the whole document from compiling.
+- Escape LaTeX special characters in the words of a cell: `\%`, `\&`, `\#`,
+  and `\_` for an underscore in a word. A bare `%` comments out the rest of
+  the row, and a bare `&` adds a column.
 - No vertical rules (`|`) in the column specification, and no `\hline`; use
   \toprule, \midrule and \bottomrule only. Inside math, write a conditional or
   set-builder bar as `\mid`.
@@ -1699,6 +1920,7 @@ class TextAgent:
                     data.get("content_blocks"), pending_layout_blocks, sections_dir, node_id,
                     drop_unrenderable_claims=allow_claim_drop and attempt == max_attempts,
                     markdown_structure_kept=markdown_kept,
+                    wrap_table_math=attempt == max_attempts,
                 )
                 used_tools.extend(self._execute_tools(data.get("tool_requests", [])))
                 for block in new_blocks:
@@ -2241,8 +2463,14 @@ rather than guessing its content):
         node_id: str,
         drop_unrenderable_claims: bool = False,
         markdown_structure_kept: Optional[Dict[str, int]] = None,
+        wrap_table_math: bool = False,
     ) -> List[ContentBlock]:
         """Validate one attempt's blocks against the requested layout blocks.
+
+        ``wrap_table_math`` (the loop's last attempt, 2026-12-03): a table
+        cell that is one bare math expression is wrapped in ``$...$`` and
+        recorded in ``metadata["table_math_wrapped"]`` instead of failing
+        ``bare_math_notation`` (see ``find_table_math_outside_math_mode``).
 
         ``markdown_structure_kept`` (block id -> times already sent back for
         it): a listed block's ``markdown_structure`` error is dropped and the
@@ -2330,6 +2558,36 @@ rather than guessing its content):
                     ambiguous_count=len(found) - safe_count,
                     latency_s=latency_s,
                 )
+
+        # Last attempt only: a table cell that is one bare math expression
+        # ("x_i", "n", "f^{(n)}(a)") is wrapped in $...$ here instead of
+        # failing the section -- the writer was already told about it with
+        # the exact cell and fix and did not change it. Before the
+        # calculation rendering below, so the anchors it records are offsets
+        # into the wrapped text; a cell holding a [[calc:...]] placeholder is
+        # never wrapped (it has a word in it). A cell that mixes words and
+        # math is not wrapped and still fails bare_math_notation.
+        if wrap_table_math and self.enabled_validators.get("bare_math_notation", True):
+            for content_block, layout_block in zip(blocks, layout_blocks):
+                if layout_block.kind not in _TABLE_LAYOUT_KINDS:
+                    continue
+                findings = find_table_math_outside_math_mode(content_block.content, layout_block.kind.value)
+                content, wrapped = wrap_table_math_cells(content_block.content, findings)
+                if wrapped:
+                    content_block.content = content
+                    content_block.metadata = {
+                        **content_block.metadata,
+                        "table_math_wrapped": [
+                            {
+                                "row": finding.row,
+                                "column": finding.column,
+                                "cell": finding.cell,
+                                "problems": list(finding.problems),
+                                "wrapped": finding.wrapped,
+                            }
+                            for finding in wrapped
+                        ],
+                    }
 
         # Fix B / B4: render each block's declared calculations
         # ([[calc:...]] placeholders -> numbers + recorded anchors). A
@@ -2667,14 +2925,25 @@ rather than guessing its content):
         # equation is exempt: its whole "content" IS a math body (see
         # <Content rules by block type>), so it never needs its own $...$
         # wrapper -- the composer's _render_equation supplies the delimiters.
+        # A table block's cells are also read cell by cell for '_'/'^' and,
+        # in a notation table, a bare symbol (see
+        # find_table_math_outside_math_mode). One error for both: the retry
+        # prompt shows one error per block.
         if (
             layout_block.kind != LayoutBlockKind.EQUATION
             and self.enabled_validators.get("bare_math_notation", True)
         ):
+            messages: List[str] = []
             try:
                 _validate_bare_math_commands(content_block.content, block_id)
             except ValueError as exc:
-                errors.append(SemanticBlockError("bare_math_notation", block_id, str(exc)))
+                messages.append(str(exc))
+            if layout_block.kind in _TABLE_LAYOUT_KINDS:
+                findings = find_table_math_outside_math_mode(content_block.content, layout_block.kind.value)
+                if findings:
+                    messages.append(describe_table_math_findings(block_id, findings))
+            if messages:
+                errors.append(SemanticBlockError("bare_math_notation", block_id, " ".join(messages)))
 
         if layout_block.kind == LayoutBlockKind.FIGURE and self.enabled_validators.get("figure_content", True):
             if content_block.asset_id != layout_block.asset_id:

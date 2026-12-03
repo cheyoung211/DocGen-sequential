@@ -8,7 +8,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 from src.common.schemas import ContentBlock, SemanticBlockType, TextAgentOutput
 
@@ -1186,6 +1186,9 @@ _TABLE_RULE_COMMANDS = re.compile(
     r"|\\cmidrule(?:\([^)]*\))?\{[^}]*\}"
 )
 _TABLE_INLINE_MATH = re.compile(r"(?<!\\)\$[^$]*\$|\\\(.*?\\\)", re.DOTALL)
+#: Rule/spacing commands that sit between table rows, not inside a cell
+#: (TextAgent's table math-mode check strips them off the front of a cell).
+TABLE_RULE_COMMANDS = _TABLE_RULE_COMMANDS
 
 
 def _read_brace_group(text: str, start: int) -> "Optional[tuple[str, int]]":
@@ -1253,23 +1256,12 @@ def _column_spec_count(spec: str) -> Optional[int]:
     return count
 
 
-def validate_latex_table_columns(content: str, block_id: Optional[str]) -> None:
-    """Reject a LaTeX tabular/tabularx/longtable fragment whose rows don't have
-    the number of cells its column specification declares, or whose text has
-    a bare '%'.
-
-    This is the LaTeX counterpart of ``validate_markdown_table_columns``,
-    added 2026-11-29 when the writer was told to write tables in LaTeX instead
-    of Markdown pipe tables. A pipe table went through the composer's
-    deterministic converter, which escaped every cell. A LaTeX fragment is
-    used as written. So a missing or extra '&' ("Extra alignment tab") or a
-    bare '%' (it comments out the rest of the row) would otherwise only show
-    up at compile time, where nothing retries just this block.
-
-    Lenient by design: inline math is stripped before counting (a matrix
-    inside $...$ has its own '&'), a row with \\multicolumn is skipped, and
-    an unreadable column spec skips the whole table.
-    """
+def iter_latex_tables(content: str) -> "Iterator[tuple[str, str, int, int]]":
+    """Yield ``(environment name, column spec, body start, body end)`` for
+    each tabular/tabularx/longtable/array opening in ``content`` whose
+    column specification can be read. ``content[body_start:body_end]`` is
+    the table body (up to its ``\\end{...}``, or the end of ``content`` when
+    it is never closed)."""
     for opening in _LATEX_TABLE_OPEN.finditer(content):
         name = opening.group("name")
         index = opening.end()
@@ -1288,11 +1280,32 @@ def validate_latex_table_columns(content: str, block_id: Optional[str]) -> None:
         if spec_group is None:
             continue
         spec, body_start = spec_group
+        end = content.find(f"\\end{{{name}}}", body_start)
+        yield name, spec, body_start, end if end != -1 else len(content)
+
+
+def validate_latex_table_columns(content: str, block_id: Optional[str]) -> None:
+    """Reject a LaTeX tabular/tabularx/longtable fragment whose rows don't have
+    the number of cells its column specification declares, or whose text has
+    a bare '%'.
+
+    This is the LaTeX counterpart of ``validate_markdown_table_columns``,
+    added 2026-11-29 when the writer was told to write tables in LaTeX instead
+    of Markdown pipe tables. A pipe table went through the composer's
+    deterministic converter, which escaped every cell. A LaTeX fragment is
+    used as written. So a missing or extra '&' ("Extra alignment tab") or a
+    bare '%' (it comments out the rest of the row) would otherwise only show
+    up at compile time, where nothing retries just this block.
+
+    Lenient by design: inline math is stripped before counting (a matrix
+    inside $...$ has its own '&'), a row with \\multicolumn is skipped, and
+    an unreadable column spec skips the whole table.
+    """
+    for _name, spec, body_start, body_end in iter_latex_tables(content):
         columns = _column_spec_count(spec)
         if not columns:
             continue
-        end = content.find(f"\\end{{{name}}}", body_start)
-        body = content[body_start:end if end != -1 else len(content)]
+        body = content[body_start:body_end]
         if re.search(r"(?<!\\)%", body):
             raise ValueError(
                 f"Block '{block_id}': the LaTeX table contains a bare '%', which comments out "
