@@ -183,7 +183,53 @@ done
   - 중앙값: basic 2048, intermediate 3639, advanced 5828, extreme 7310.
 - **비용:** 문서당 토큰 중앙값 80k(이전 72k), 시간 중앙값 262초(이전 244초). 전체 실행 1시간 49분.
 
-### 6.6 결정 필요
+### 6.6 contract satisfaction과 복구 (2026-12-03 중간 결과용으로 추가 계산)
+
+Notion 페이지 "중간 실험 결과: G4 재고정 run (2026-12-03)"(Multimodal Agents 아래)에 같은 내용이 있다.
+
+- **compile 단계:**
+  - compile까지 도달: 152/160
+  - 첫 compile 성공: 138/152
+  - compile 복구 후 성공: 146/152 (복구 8건, 모두 "Missing $")
+- **contract satisfaction:** 현재 코드와 `benchmark_v2_long`으로 다시 계산했다.
+  - PDF 146개: overall 0.899 (sd 0.084), 필수 섹션 0.864, 필수 component 0.860, 용어 0.982, 기호 0.896(120개 문서).
+  - discovered 159개 전체: overall 0.897.
+- **누락 component 88/652:**
+  - 그림/타임라인 20/20 (이미지 생성 끔)
+  - 용어표 28/32, 증명 10/17, worked example 11/109, 분류표 8/40, 비교 callout 5/20, 비교표 3/34, 정의 3/114
+- **Table 4 (trajectory 그룹, 159개):**
+
+| 그룹 | n | compile | contract |
+|---|---|---|---|
+| A | 42 | 100% | 0.895 |
+| B | 47 | 100% | 0.908 |
+| C | 55 | 89% | 0.894 |
+| D | 15 | 53% | 0.880 |
+
+- **작성 단계 검사기:**
+  - 재작성 232회 중 152회 성공(101개 문서).
+  - 코드별 거부(회복):
+
+| 코드 | 거부 | 회복 |
+|---|---|---|
+| forbidden_environment | 76 | 71 |
+| bare_math_notation | 53 | 41 |
+| table_columns | 51 | 31 |
+| markdown_structure | 46 | 46 |
+| manual_label | 20 | 17 |
+| equation_shape | 19 | 19 |
+| empty_content | 18 | 0 |
+| 응답 형식 | 31 | 30 |
+
+- **planner 재작성:** 48회 중 41회 성공.
+- **재생성:**
+
+```bash
+python src/evaluation/paper_tables.py --condition "All verifiers=outputs/g4_refreeze_12031059" \
+  --benchmark dataset2/long_benchmark/benchmark_v2_long.jsonl
+```
+
+### 6.7 결정 필요
 
 - **본문 숫자 수정:** 정밀도 29%로 맞게 고친 것보다 망가뜨린 것이 많다. 이 run을 그대로 고정본으로 쓸지, 수정 경로를 바꾼 뒤 다시 고정할지 정해야 한다.
 - **산문의 돈 `$`:** 검사를 넣을지 정해야 한다.
