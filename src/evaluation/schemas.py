@@ -206,6 +206,80 @@ class ContractResult(BaseModel):
     details: Dict[str, List[ContractCategoryDetail]] = Field(default_factory=dict)
 
 
+class SemanticVerdict(str, Enum):
+    PASS = "pass"
+    FAIL = "fail"
+    #: no valid sample, or as many valid pass as fail samples
+    UNKNOWN = "unknown"
+
+
+class SemanticSample(BaseModel):
+    """One sampled answer of the judge about one target."""
+
+    #: "pass"/"fail" as the judge wrote it; None when the answer had no usable verdict
+    verdict: Optional[str] = None
+    evidence: str = ""
+    #: the second quote of a DEP-CONS answer (from the source section)
+    source_evidence: str = ""
+    reason: str = ""
+    #: whether the quote occurs in the text the judge was shown; None when no quote was required
+    evidence_found: Optional[bool] = None
+    #: counts toward the vote: a verdict, and a found quote wherever one is required
+    valid: bool = False
+
+
+class SemanticJudgment(BaseModel):
+    """The judge's majority verdict on one contract target.
+
+    ``target_id`` uses the gold task ids (``gold_labels.py``): ``<section_id>#p<n>``
+    for SEC-POINT, ``<dependency_id>::<target>`` for DEP-CONS, so a human
+    label and a judge verdict on the same target can be paired."""
+
+    criterion_id: str
+    target_id: str
+    description: str
+    verdict: SemanticVerdict
+    #: where the passing quote was found: a section heading, "document" (front matter), or None
+    location: Optional[str] = None
+    #: True when a SEC-POINT failed in its own section and passed elsewhere (rubric R3)
+    elsewhere: bool = False
+    evidence: str = ""
+    reason: str = ""
+    #: pass / fail / invalid sample counts
+    votes: Dict[str, int] = Field(default_factory=dict)
+    samples: List[SemanticSample] = Field(default_factory=list)
+
+
+class SemanticJudgeConfig(BaseModel):
+    judge_model: str
+    base_url: str
+    prompt_version: str
+    n_samples: int
+    temperature: float
+    max_tokens: int
+    extra: Dict[str, Any] = Field(default_factory=dict)
+
+
+class SemanticContractResult(BaseModel):
+    """LLM-judged contract satisfaction for one document, recorded NEXT TO the
+    deterministic ``ContractResult`` and never merged into it.
+
+    Each score is the share of decided targets that passed; ``unknown``
+    targets are left out of the score and counted in ``unknown``."""
+
+    sample_id: str
+    sec_point: Optional[float] = None
+    sec_purpose: Optional[float] = None
+    dep_cons: Optional[float] = None
+    doc_alignment: Optional[float] = None
+    overall: Optional[float] = None
+    unknown: Dict[str, int] = Field(default_factory=dict)
+    judge: SemanticJudgeConfig
+    judgments: List[SemanticJudgment] = Field(default_factory=list)
+    usage: Dict[str, int] = Field(default_factory=dict)
+    errors: List[str] = Field(default_factory=list)
+
+
 class TokenUsage(BaseModel):
     total_input_tokens: int = 0
     total_output_tokens: int = 0

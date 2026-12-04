@@ -336,16 +336,29 @@ def _match(req, sections: Sequence[Tuple[str, str]], claimed: Set[int], topic: S
     return (best, "keyword_overlap") if best is not None else (None, "unmatched")
 
 
-def score_sections(sections: Sequence[Tuple[str, str]], item: BenchmarkItem):
+def match_sections(sections: Sequence[Tuple[str, str]], item: BenchmarkItem) -> Dict[str, Tuple[Optional[int], str]]:
+    """required section_id -> (index into ``sections`` or None, how matched),
+    in contract order; a heading is claimed by at most one required section."""
     topic = _keywords(item.title)
-    details, scores, claimed = [], [], set()
+    claimed: Set[int] = set()
+    out: Dict[str, Tuple[Optional[int], str]] = {}
     for req in item.required_sections:
         index, via = _match(req, sections, claimed, topic)
+        if index is not None:
+            claimed.add(index)
+        out[req.section_id] = (index, via)
+    return out
+
+
+def score_sections(sections: Sequence[Tuple[str, str]], item: BenchmarkItem):
+    matches = match_sections(sections, item)
+    details, scores = [], []
+    for req in item.required_sections:
+        index, via = matches[req.section_id]
         if index is None:
             details.append(ContractCategoryDetail(item_id=req.section_id, status="missing", reason="no matching heading", matched_via=via))
             scores.append(0.0)
             continue
-        claimed.add(index)
         haystack = sections[index][1].casefold()
         if req.required_points:
             hit = sum(1 for p in req.required_points if _point_is_evidenced(p, haystack))
