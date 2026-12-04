@@ -84,6 +84,8 @@ def health(docs) -> dict:
                 unknown += 1
                 per[f"unknown:{j.criterion_id}"] += 1
                 continue
+            if j.verdict.value == "n/a":
+                per[f"n/a:{j.criterion_id}"] += 1
             decided += 1
             # the deciding phase's samples: the last n (whole-document answer for retried points)
             n = r.judge.n_samples
@@ -160,7 +162,7 @@ def between_judges(a, b) -> dict:
             va = {(j.criterion_id, j.target_id): j.verdict.value for j in a[cond][sid].judgments if j.samples}
             vb = {(j.criterion_id, j.target_id): j.verdict.value for j in b[cond][sid].judgments if j.samples}
             for key in set(va) & set(vb):
-                if "unknown" not in (va[key], vb[key]):
+                if va[key] in ("pass", "fail") and vb[key] in ("pass", "fail"):
                     per[key[0]].append((va[key], vb[key]))
         out[cond] = {c: kappa(p) for c, p in sorted(per.items())}
         out[cond]["all"] = kappa([x for p in per.values() for x in p])

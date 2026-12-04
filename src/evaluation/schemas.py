@@ -209,14 +209,16 @@ class ContractResult(BaseModel):
 class SemanticVerdict(str, Enum):
     PASS = "pass"
     FAIL = "fail"
-    #: no valid sample, or as many valid pass as fail samples
+    #: a conditional required point whose condition does not arise (prompt sem_v2); left out of the score
+    NOT_APPLICABLE = "n/a"
+    #: no valid sample, or a tie for the most valid samples
     UNKNOWN = "unknown"
 
 
 class SemanticSample(BaseModel):
     """One sampled answer of the judge about one target."""
 
-    #: "pass"/"fail" as the judge wrote it; None when the answer had no usable verdict
+    #: "pass"/"fail" (or "n/a" for a required point) as the judge wrote it; None when the answer had no usable verdict
     verdict: Optional[str] = None
     evidence: str = ""
     #: the second quote of a DEP-CONS answer (from the source section)
@@ -224,6 +226,8 @@ class SemanticSample(BaseModel):
     reason: str = ""
     #: whether the quote occurs in the text the judge was shown; None when no quote was required
     evidence_found: Optional[bool] = None
+    #: "verbatim" or "near" (``contract_semantic.evidence_match``); None when not found or not required
+    evidence_match: Optional[str] = None
     #: counts toward the vote: a verdict, and a found quote wherever one is required
     valid: bool = False
 
@@ -264,8 +268,8 @@ class SemanticContractResult(BaseModel):
     """LLM-judged contract satisfaction for one document, recorded NEXT TO the
     deterministic ``ContractResult`` and never merged into it.
 
-    Each score is the share of decided targets that passed; ``unknown``
-    targets are left out of the score and counted in ``unknown``."""
+    Each score is the share of pass/fail targets that passed; ``unknown``
+    and ``n/a`` targets are left out of the score and counted separately."""
 
     sample_id: str
     sec_point: Optional[float] = None
@@ -274,6 +278,7 @@ class SemanticContractResult(BaseModel):
     doc_alignment: Optional[float] = None
     overall: Optional[float] = None
     unknown: Dict[str, int] = Field(default_factory=dict)
+    not_applicable: Dict[str, int] = Field(default_factory=dict)
     judge: SemanticJudgeConfig
     judgments: List[SemanticJudgment] = Field(default_factory=list)
     usage: Dict[str, int] = Field(default_factory=dict)

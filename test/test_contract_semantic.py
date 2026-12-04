@@ -12,13 +12,16 @@ from typing import Callable, Dict, List, Tuple
 
 from src.dataset.schemas import BenchmarkItem, DependencyRelation
 from src.evaluation.metrics.contract_semantic import (
+    SYSTEM_PROMPT,
     doc_checklist,
     evaluate_contract_semantic,
     evidence_found,
+    evidence_match,
     normalize_for_quote,
     overview_parts,
     parse_answer,
     prompt_fingerprint,
+    rescore_result,
     ShownText,
     _entries,
     _verdict,
@@ -65,6 +68,18 @@ class QuoteTest(unittest.TestCase):
         self.assertTrue(evidence_found("$\\pi(\\theta|y) = \\frac{P(y|\\theta)\\pi(\\theta)}{P(y)} = "
                                        "\\frac{\\mathcal{L}(\\theta)\\pi(\\theta)}{\\int \\mathcal{L}(\\theta)\\pi(\\theta)\\,d\\theta}$", shown))
 
+    def test_a_loosely_copied_quote_is_near_and_another_text_is_not(self) -> None:
+        shown = ShownText.of("The weighted average cost of capital serves as the foundational metric for corporate "
+                             "valuation and capital budgeting, representing the blended opportunity cost of the firm.")
+        exact = "serves as the foundational metric for corporate valuation and capital budgeting"
+        loose = ("The weighted average cost of capital serves as the foundational benchmark for corporate valuation "
+                 "and capital budgeting, representing the blended opportunity cost of the firm.")
+        other = "The cost of equity is estimated with the capital asset pricing model and a market risk premium."
+        self.assertEqual(evidence_match(exact, shown), "verbatim")
+        self.assertEqual(evidence_match(loose, shown), "near")
+        self.assertIsNone(evidence_match(other, shown))
+        self.assertFalse(evidence_found(loose, shown))
+
     def test_a_rendered_symbol_matches_its_latex(self) -> None:
         source = normalize_for_quote("captured by the likelihood function, $\\mathcal{L}(\\theta)$, which is proportional to")
         self.assertTrue(evidence_found("captured by the likelihood function, ℒ(θ), which is proportional to", source))
@@ -89,6 +104,16 @@ class AnswerTest(unittest.TestCase):
         self.assertEqual([_verdict(entries[k]["verdict"]) for k in ("P1", "P2", "P3")], ["pass", "fail", "pass"])
         self.assertIsNone(_verdict("partially"))
         self.assertEqual(_entries({"points": "none"}, "points", "P"), {})
+
+    def test_n_a_is_a_verdict_only_where_allowed(self) -> None:
+        self.assertEqual(_verdict("N/A", allow_na=True), "n/a")
+        self.assertEqual(_verdict("not applicable", allow_na=True), "n/a")
+        self.assertIsNone(_verdict("n/a"))
+        na = SemanticSample(verdict="n/a", valid=True)
+        p = SemanticSample(verdict="pass", valid=True)
+        self.assertEqual(vote([na, na, p])[0], SemanticVerdict.NOT_APPLICABLE)
+        self.assertEqual(vote([na, p])[0], SemanticVerdict.UNKNOWN)
+        self.assertEqual(vote([na, p, p])[2], {"pass": 2, "fail": 0, "invalid": 0, "n/a": 1})
 
     def test_the_majority_of_valid_samples_decides(self) -> None:
         p, f, bad = (SemanticSample(verdict="pass", valid=True), SemanticSample(verdict="fail", valid=True),
@@ -222,6 +247,37 @@ class EvaluateTest(unittest.TestCase):
         if missing.required_points:
             point = next(j for j in result.judgments if j.target_id == f"{missing.section_id}#p1")
             self.assertTrue(point.elsewhere)
+
+    def test_rescoring_the_same_answers_gives_the_same_verdicts(self) -> None:
+        judge = ScriptedJudge(answer)
+        with tempfile.TemporaryDirectory() as tmp:
+            write_document(Path(tmp), self.ITEM)
+            result = evaluate_contract_semantic(Path(tmp), self.ITEM, judge)
+            again = rescore_result(result, Path(tmp), self.ITEM)
+        self.assertEqual([(j.target_id, j.verdict, j.elsewhere, j.votes) for j in again.judgments],
+                         [(j.target_id, j.verdict, j.elsewhere, j.votes) for j in result.judgments])
+        self.assertEqual((again.sec_point, again.dep_cons, again.doc_alignment), (result.sec_point, result.dep_cons, result.doc_alignment))
+        self.assertEqual(again.judge.extra["evidence_rule"], "verbatim_or_trigram0.8")
+
+    def test_a_conditional_point_that_does_not_arise_is_n_a_and_out_of_the_score(self) -> None:
+        def na_answer(user: str) -> List[dict]:
+            if "Required section:" in user:
+                text = _shown(user)[0]
+                n = len(re.findall(r"^P\d+\. ", user, re.M))
+                points = [{"id": f"P{k}", "verdict": "pass", "evidence": _quote(text), "reason": ""} for k in range(1, n)]
+                points.append({"id": f"P{n}", "verdict": "n/a", "evidence": "", "reason": "no such case"})
+                return [{"points": points, "purpose": {"verdict": "pass", "evidence": _quote(text), "reason": ""}}] * 3
+            return answer(user)
+        judge = ScriptedJudge(na_answer)
+        with tempfile.TemporaryDirectory() as tmp:
+            write_document(Path(tmp), self.ITEM)
+            result = evaluate_contract_semantic(Path(tmp), self.ITEM, judge)
+        na = [j for j in result.judgments if j.verdict == SemanticVerdict.NOT_APPLICABLE]
+        self.assertEqual(len(na), sum(1 for s in self.ITEM.required_sections if s.required_points))
+        self.assertFalse(any("ANY part of the document" in c for c in judge.calls))
+        self.assertEqual(result.sec_point, 1.0)
+        self.assertEqual(result.not_applicable["SEC-POINT"], len(na))
+        self.assertIn("Reading rules:", SYSTEM_PROMPT)
 
     def test_no_document_gives_an_empty_result(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
