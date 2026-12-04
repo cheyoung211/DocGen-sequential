@@ -134,7 +134,8 @@ class OpenAICompatibleJudge:
         usage = response.usage
         return texts, {"calls": 1, "input_tokens": getattr(usage, "prompt_tokens", 0) or 0,
                        "output_tokens": getattr(usage, "completion_tokens", 0) or 0,
-                       "truncated": sum(1 for c in response.choices if c.finish_reason == "length")}
+                       "truncated": sum(1 for c in response.choices if c.finish_reason == "length"),
+                       "empty": sum(1 for c in response.choices if c.finish_reason != "length" and not (c.message.content or "").strip())}
 
 
 # --- reading the answer ------------------------------------------------------------
@@ -156,6 +157,12 @@ def normalize_for_quote(text: str) -> str:
 
 #: a quote that is (almost) all math is compared character for character instead, if at least this long
 MIN_MATH_QUOTE_CHARS = 12
+#: dropped before that comparison: whitespace, alignment marks, row breaks, math delimiters, sizing and labels
+_MATH_NOISE = re.compile(r"\s+|&|\\\\|\$|\\left|\\right|\\label\{[^}]*\}|\\nonumber|\\notag|\\displaystyle")
+
+
+def _compact_math(text: str) -> str:
+    return _MATH_NOISE.sub("", text)
 
 
 @dataclass(frozen=True)
@@ -163,11 +170,11 @@ class ShownText:
     """The text a judge was shown, in the two forms quotes are looked up in."""
 
     words: str     # ``normalize_for_quote``
-    compact: str   # the LaTeX source with all whitespace removed
+    compact: str   # the LaTeX source without whitespace, alignment marks, row breaks and labels
 
     @classmethod
     def of(cls, text: str) -> "ShownText":
-        return cls(words=normalize_for_quote(text), compact=re.sub(r"\s+", "", text))
+        return cls(words=normalize_for_quote(text), compact=_compact_math(text))
 
 
 def _fragments_found(quote: str, normalized_text: str) -> bool:
@@ -190,7 +197,9 @@ def evidence_found(quote: str, shown) -> bool:
     checked. A ``\\n``/``\\t``/``\\r`` left in the quote is a JSON line break
     the backslash repair kept, unless it starts a LaTeX command (``\\nabla``,
     ``\\theta``): both readings are tried. A quote with too few words to check
-    (a formula) must occur verbatim in the source, whitespace ignored.
+    (a formula) must occur verbatim in the source, ignoring whitespace,
+    ``&``, row breaks, ``$``, ``\\left``/``\\right`` and labels (a judge
+    often joins the rows of an ``align``).
 
     ``shown`` is a ``ShownText``, or a ``normalize_for_quote`` string (words
     only)."""
@@ -202,7 +211,7 @@ def evidence_found(quote: str, shown) -> bool:
         return True
     if shown.compact and len(normalize_for_quote(quote).split()) < MIN_QUOTE_WORDS:
         for v in variants:
-            compact = re.sub(r"\s+", "", v).strip("$")
+            compact = _compact_math(v)
             if len(compact) >= MIN_MATH_QUOTE_CHARS and compact in shown.compact:
                 return True
     return False
@@ -221,8 +230,9 @@ def parse_answer(text: str) -> Optional[dict]:
 
 
 def _verdict(value) -> Optional[str]:
-    v = str(value or "").strip().casefold()
-    return v if v in ("pass", "fail") else None
+    """"pass"/"fail", also written "Pass.", "PASSED", "failed"."""
+    v = re.sub(r"[^a-z]", "", str(value or "").casefold())
+    return "pass" if v in ("pass", "passed") else "fail" if v in ("fail", "failed") else None
 
 
 def _sample(entry: Optional[dict], shown: ShownText, *, quote_key: str = "evidence", quote_on_fail: bool = False,
@@ -254,13 +264,17 @@ def vote(samples: Sequence[SemanticSample]) -> Tuple[SemanticVerdict, Optional[S
     return verdict, chosen, {"pass": passes, "fail": fails, "invalid": len(samples) - len(valid)}
 
 
-def _entries(answer: Optional[dict], key: str) -> Dict[str, dict]:
-    """``{"points": [{"id": "P1", ...}]}`` -> {"P1": {...}}; ids compared
-    upper-cased."""
+def _entries(answer: Optional[dict], key: str, prefix: str) -> Dict[str, dict]:
+    """``{"points": [{"id": "P1", ...}]}`` -> {"P1": {...}}. The number in the
+    id decides ("P1", "p1", "1" and "P1." are the same); an entry without a
+    number takes its position in the list. The first entry for an id wins."""
     out: Dict[str, dict] = {}
-    for entry in (answer or {}).get(key) or []:
-        if isinstance(entry, dict) and entry.get("id") is not None:
-            out[str(entry["id"]).strip().upper()] = entry
+    entries = (answer or {}).get(key) if isinstance(answer, dict) else None
+    for position, entry in enumerate(entries if isinstance(entries, list) else [], start=1):
+        if not isinstance(entry, dict):
+            continue
+        number = re.search(r"\d+", str(entry.get("id", "")))
+        out.setdefault(f"{prefix}{number.group() if number else position}", entry)
     return out
 
 
@@ -496,7 +510,7 @@ def evaluate_contract_semantic(project_dir: Path, item: BenchmarkItem, judge: Ju
             heading, text = doc.section(req.section_id)
             shown = ShownText.of(text)
             for n, point in enumerate(req.required_points, start=1):
-                point_samples[f"{req.section_id}#p{n}"] = [_sample(_entries(a, "points").get(f"P{n}"), shown) for a in samples]
+                point_samples[f"{req.section_id}#p{n}"] = [_sample(_entries(a, "points", "P").get(f"P{n}"), shown) for a in samples]
             purpose = [_sample((a or {}).get("purpose"), shown) for a in samples]
             judgments.append(_judgment("SEC-PURPOSE", req.section_id, f"{req.title}: {req.purpose}", purpose, doc))
         elif kind == "consistency":
@@ -510,7 +524,7 @@ def evaluate_contract_semantic(project_dir: Path, item: BenchmarkItem, judge: Ju
                                        dep_samples, doc))
         else:
             shown = ShownText.of(doc.body)
-            entries = [_entries(a, "items") for a in samples]
+            entries = [_entries(a, "items", "D") for a in samples]
             for n, check in enumerate(payload, start=1):
                 judgments.append(_judgment("DOC-ALIGN", check.target_id, check.text,
                                            [_sample(e.get(f"D{n}"), shown) for e in entries], doc))
@@ -545,7 +559,7 @@ def evaluate_contract_semantic(project_dir: Path, item: BenchmarkItem, judge: Ju
         keyed = [(f"Q{n}", title, point) for n, (_, _, title, point) in enumerate(retry, start=1)]
         samples = ask(elsewhere_prompt(item, keyed, doc.body))
         shown = ShownText.of(doc.body)
-        entries = [_entries(a, "points") for a in samples]
+        entries = [_entries(a, "points", "Q") for a in samples]
         for (key, _, _), (target, section_id, title, point) in zip(keyed, retry):
             again = _judgment("SEC-POINT", target, f"[{title}] {point}", [_sample(e.get(key), shown) for e in entries], doc)
             if target in points:

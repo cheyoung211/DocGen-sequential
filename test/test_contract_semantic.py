@@ -20,6 +20,8 @@ from src.evaluation.metrics.contract_semantic import (
     parse_answer,
     prompt_fingerprint,
     ShownText,
+    _entries,
+    _verdict,
     vote,
 )
 from src.evaluation.schemas import SemanticJudgeConfig, SemanticSample, SemanticVerdict
@@ -57,6 +59,12 @@ class QuoteTest(unittest.TestCase):
         self.assertFalse(evidence_found("\\pi(\\theta|y) &= \\frac{P(\\theta)}{P(y)}", shown))
         self.assertFalse(evidence_found("$\\pi(y)$", shown))
 
+    def test_a_formula_quote_may_join_the_rows_of_an_align(self) -> None:
+        shown = ShownText.of("\\begin{align} \\pi(\\theta|y) &= \\frac{P(y|\\theta)\\pi(\\theta)}{P(y)} \\label{eq:b} \\\\\n"
+                             " &= \\frac{\\mathcal{L}(\\theta)\\pi(\\theta)}{\\int \\mathcal{L}(\\theta)\\pi(\\theta)\\,d\\theta} \\end{align}")
+        self.assertTrue(evidence_found("$\\pi(\\theta|y) = \\frac{P(y|\\theta)\\pi(\\theta)}{P(y)} = "
+                                       "\\frac{\\mathcal{L}(\\theta)\\pi(\\theta)}{\\int \\mathcal{L}(\\theta)\\pi(\\theta)\\,d\\theta}$", shown))
+
     def test_a_rendered_symbol_matches_its_latex(self) -> None:
         source = normalize_for_quote("captured by the likelihood function, $\\mathcal{L}(\\theta)$, which is proportional to")
         self.assertTrue(evidence_found("captured by the likelihood function, ℒ(θ), which is proportional to", source))
@@ -73,6 +81,14 @@ class AnswerTest(unittest.TestCase):
         self.assertEqual(parse_answer(text)["points"][0]["evidence"], "so \\frac{a}{b} = \\alpha holds")
         self.assertIsNone(parse_answer("no json here"))
         self.assertIsNone(parse_answer(""))
+
+    def test_ids_and_verdicts_are_read_loosely(self) -> None:
+        answer = {"points": [{"id": "p1", "verdict": "Pass."}, {"id": 2, "verdict": "FAILED"}, {"verdict": "pass"}, "junk"]}
+        entries = _entries(answer, "points", "P")
+        self.assertEqual(sorted(entries), ["P1", "P2", "P3"])
+        self.assertEqual([_verdict(entries[k]["verdict"]) for k in ("P1", "P2", "P3")], ["pass", "fail", "pass"])
+        self.assertIsNone(_verdict("partially"))
+        self.assertEqual(_entries({"points": "none"}, "points", "P"), {})
 
     def test_the_majority_of_valid_samples_decides(self) -> None:
         p, f, bad = (SemanticSample(verdict="pass", valid=True), SemanticSample(verdict="fail", valid=True),
