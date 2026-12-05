@@ -313,6 +313,65 @@ Gemma는 `01b9f47` 코드로 돌렸다. 처음에는 GPU 1 한 장이었고, 도
   - 다만 차이의 크기는 판정 모델과 프롬프트에 따라 0.055–0.114로 달라진다.
 - **주 판정 모델은 Gemma 4 31B(v2)로 한다.** 미리 정한 기준(무효 표본, unknown, 만장일치)에서 v2에서도 Gemma가 셋 다 낫고, v2의 n/a 규칙도 따른다. gpt-oss-20b는 보조 판정 모델로 함께 보고한다.
 
+### 6.7 전체 160개 판정 (Gemma 4 31B, v2, 2026-12-05–06)
+
+dev pilot과 같은 설정(`sem_v2`, 프롬프트 지문 `fd8f3480c51f`, n=3, temperature 0.7)으로 160개 항목 × 세 조건을 판정했다. dev 16개는 6.5의 결과를 그대로 썼고 나머지 144개를 새로 판정했다. 코드는 `269017d`이다. No-verifier와 Single run의 `git_dirty=True`는 run 도중 새로 만든 분석 스크립트(untracked) 때문이며, 판정 코드는 같다. GPU 0·1(TP2)에서 약 10.5시간, 호출 4,741번, 입력 12.4M·출력 21.4M 토큰이 들었다. 집계는 `scripts/analyze_semantic_judge.py`와 `summarize_semantic_judge.py`로 했다.
+
+**판정 대상.** 본문(`main.tex`)이 있는 문서만 판정한다. Full 153개(PDF 146), No-verifier 137개(PDF 103), Single-LLM 160개(PDF 65)다. 본문이 없는 문서(Full 7, No-verifier 23)는 `errors=["no main.tex body"]`로 남고 점수에서 빠진다.
+
+**판정 모델 상태.** 무효 표본 0.4% / 0.4% / 1.0%, unknown 대상 0.0% / 0.0% / 0.1%, 유효 표본 만장일치 97.6% / 97.8% / 94.5%(Full / No-verifier / Single). 출력 길이 초과는 4번이다.
+
+**조건별 점수 (문서 평균)**
+
+| | Full (153) | No-verifier (137) | Single-LLM (160) |
+|---|---|---|---|
+| SEC-POINT | 0.960 | 0.965 | **0.869** |
+| SEC-PURPOSE | 0.992 | 0.993 | 0.974 |
+| DEP-CONS (대상 수) | 0.947 (76) | 0.986 (71) | 0.975 (80) |
+| DOC-ALIGN | 0.984 | 0.988 | 0.996 |
+| 전체 | 0.975 | 0.982 | 0.951 |
+| n/a로 정해진 point | 13 | 9 | 68 |
+| 문서 전체에서 충족(R3) | 22 | 27 | 231 |
+
+dev가 아닌 144개 항목만 보아도 SEC-POINT, SEC-PURPOSE, DOC-ALIGN, 전체 점수는 0.003 이내로 같다(Full SEC-POINT 0.960, No-verifier 0.963, Single 0.867). DEP-CONS만 Full이 0.959로 0.012 오른다.
+
+**짝지은 차이** (뒤 조건 − 앞 조건, 95% bootstrap CI)
+
+| 비교 | 문서 | SEC-POINT | SEC-PURPOSE | DOC-ALIGN | 전체 |
+|---|---|---|---|---|---|
+| Full → No-verifier, 본문 모두 있음 | 131 | +0.007 [−0.003, 0.016] | +0.002 [−0.002, 0.008] | +0.004 [−0.006, 0.015] | +0.007 [−0.002, 0.017] |
+| Full → No-verifier, PDF 모두 있음 | 94 | 0.000 [−0.010, 0.011] | +0.005 [−0.001, 0.011] | +0.004 [−0.009, 0.020] | +0.005 [−0.003, 0.015] |
+| Full → Single, 본문 모두 있음 | 153 | **−0.089 [−0.106, −0.071]** | −0.019 [−0.028, −0.010] | +0.012 [0.002, 0.023] | −0.023 [−0.033, −0.013] |
+| Full → Single, PDF 모두 있음 | 63 | **−0.071 [−0.095, −0.050]** | −0.026 [−0.041, −0.012] | +0.016 [0.000, 0.034] | −0.023 [−0.033, −0.013] |
+| No-verifier → Single, 본문 모두 있음 | 137 | −0.090 [−0.108, −0.072] | −0.023 [−0.033, −0.013] | +0.007 [−0.002, 0.018] | −0.031 [−0.040, −0.022] |
+
+- **결정적 평가(2026-12-03)와 같은 결론이다.** PDF가 모두 있는 문서에서 결정적 contract는 Full − No-verifier가 −0.006 [−0.019, 0.008], Full − Single이 +0.052였다. LLM 판정도 검증기 유무는 차이가 없고(0.000), Single은 required point를 덜 충족한다(−0.071).
+- **dev pilot은 Single의 차이를 작게 잡았다.** dev Gemma v2는 −0.055였고, 전체에서는 −0.089다.
+- **DEP-CONS는 조건 차이가 없다.** 대상이 71–80개이고 CI가 0을 포함한다. Full의 fail 4개는 Limitations에 없는 한계를 Limitations에서 왔다고 쓰거나(1), Limitations가 정한 범위·조건을 바꿔 쓴 경우(3)다.
+- **DOC-ALIGN은 Single이 조금 높다.** Single 문서는 섹션 계약을 덜 지키지만 주제에서 벗어나지는 않는다. 차이(+0.012)는 작다.
+
+**결정적 평가와의 관계 (SEC-POINT, 매칭된 섹션의 point)**
+
+| | 키워드 pass·판정 fail | 키워드 fail·판정 pass | 키워드 fail·판정 fail |
+|---|---|---|---|
+| Full | 87 | 302 | 18 |
+| No-verifier | 65 | 254 | 16 |
+| Single-LLM | 128 | 548 | 218 |
+
+- 키워드 검사가 fail로 본 point 중 판정 모델이 pass로 본 것이 Full 94%, Single 67%다. 키워드 검사는 다른 말로 쓴 내용을 많이 놓친다.
+- 문서 단위 순위 상관(판정 SEC-POINT vs 결정적 `required_sections`, Spearman)은 Full −0.01, No-verifier 0.14, Single 0.22로 낮다. 두 지표가 문서를 다르게 줄 세운다. 어느 쪽이 사람과 맞는지는 gold label로만 알 수 있다.
+
+**어디서 fail이 나는가**
+
+- **"Present a notation table listing every symbol used in the document."** 한 문장이 Full SEC-POINT fail 105개 중 22개(No-verifier 81개 중 25개, Single 346개 중 21개)다. v2 읽기 규칙대로 "every"를 글자 그대로 읽어, 표에 없는 기호가 하나라도 있으면 fail로 본다. 판정 이유를 확인하면 실제로 빠진 기호(`L_1`, `\mathbb{R}`, 첨자 등)가 있다. 이 point를 빼면 SEC-POINT는 0.969 / 0.976 / 0.876이 되고 조건 차이는 그대로다. 사람이 이 요구를 얼마나 엄격하게 읽는지는 rubric에서 정해야 한다.
+- **Single:** `limitations_and_assumptions`(57%), `comparative_interpretation`(50%), `further_results`(50%), `secondary_analysis`(46%) 같은 뒤쪽 분석 섹션의 point가 많이 빠진다. 다른 섹션에서 충족한 point(R3)가 231개로 많은 것도 Single이 계약의 섹션 구조를 따르지 않기 때문이다.
+- **DOC-ALIGN fail은 Full과 No-verifier가 같은 항목에서 난다.** 예: `stats_ml_descriptive_statistics_0002`는 두 조건 모두 boxplot을 다루지 않는다(원문 확인, "boxplot"·"box plot"·"whisker" 0회). `stats_ml_hypothesis_testing_0034`, `math_real_analysis_0002`, `fin_econ_risk_analysis_0007`도 두 조건에서 같이 fail이다. 두 조건은 같은 planner를 쓰므로, 계획 단계에서 빠진 주제는 검증기가 되살리지 못한다.
+- **난이도:** Single SEC-POINT는 basic 0.921 → extreme 0.831로 내려가고, Full은 0.972 → 0.944로 덜 내려간다.
+- **도메인:** Full과 No-verifier 모두 math가 가장 낮다(0.925 / 0.923). "every symbol" notation table point는 math 항목(38개)에만 있고, Full에서 그중 22개가 fail이다. Single은 fin_econ이 가장 낮다(0.806).
+- **PDF 유무:** No-verifier에서 PDF가 없는 문서의 SEC-POINT(0.979, 34개)는 PDF가 있는 문서(0.960)와 비슷하다. 컴파일 실패는 내용 충족과 거의 무관하다.
+
+결과 파일: `outputs/semantic_judge/analysis_gemma_v2_all.json`, `summary_all_gemma_v2.json`.
+
 ## 7. 한계와 다음 단계
 
 - **사람과 맞춰 보지 않았다.** 판정 모델의 정확도는 아직 모른다. 확인 방법은 다음과 같다.
@@ -322,7 +381,8 @@ Gemma는 `01b9f47` 코드로 돌렸다. 처음에는 GPU 1 한 장이었고, 도
 - **천장 효과.** SEC-PURPOSE와 DOC-ALIGN은 세 조건 모두 0.94 이상이라 이 표본에서는 조건을 구분하지 못한다. 질문이 너무 너그러운지, 문서가 실제로 대부분 충족하는지는 사람 라벨로만 가릴 수 있다.
 - **DEP-CONS 표본이 작다.** benchmark의 `must_be_consistent_with`는 80개 항목에 하나씩 있고, 모두 "Summary가 Limitations의 범위를 지키는가"다. dev에는 3–4개뿐이었다.
 - **판정 모델에 따라 결과가 달라진다.** 조건 순서와 방향은 두 판정 모델이 같다. 개별 판정은 Single에서 6% 정도 엇갈린다. 주 판정 모델과 보조 판정 모델을 함께 보고하는 것을 권한다.
-- **dev에서 만든 규칙이다.** 인용 규칙의 80% 기준, v2 읽기 규칙, 판정 모델 선택은 모두 dev 48개 문서를 보고 정했다. test 항목(dev가 아닌 144개)에는 아직 돌리지 않았다.
+- **dev에서 만든 규칙이다.** 인용 규칙의 80% 기준, v2 읽기 규칙, 판정 모델 선택은 모두 dev 48개 문서를 보고 정했다. 2026-12-05에 Gemma v2로 전체 160개를 판정했고(§6.7), dev가 아닌 144개만 보아도 결과가 같다. gpt-oss-20b는 전체에 돌리지 않았다.
+- **gold 세트와 문서 버전이 다르다.** gold 16개 문서는 `g4_frozen_11301513`에서 뽑았고, 판정은 `g4_refreeze_12031059`에 돌렸다. 사람 라벨과 짝지으려면 gold 문서에 따로 판정하거나 gold를 다시 뽑아야 한다. gold 16개 항목 중 4개는 dev 항목이다. Notion "Gold Labeling Sheets (av_rubric_v1)" 페이지에 주의로 기록했다(2026-12-05, 수정은 보류).
 - **판정 모델 서버 환경.** Gemma 4는 `qwen_vllm`의 transformers 5.19와 맞지 않아, 별도 경로(`judge_vllm/pylib_gemma`)의 transformers 5.8.1 + tokenizers 0.22.2로 띄운다. Qwen 생성 서버의 환경은 바꾸지 않았다.
 
 ## 8. 결과 위치
@@ -335,7 +395,8 @@ Gemma는 `01b9f47` 코드로 돌렸다. 처음에는 GPU 1 한 장이었고, 도
 | `outputs/semantic_judge/gpt-oss-20b_v1_run1/` | gpt-oss-20b | v1 | `01b9f47`, 재채점 |
 | `outputs/semantic_judge/gemma-4-31b-it_v1/` | Gemma 4 31B | v1 | `01b9f47`, 재채점 |
 | `outputs/semantic_judge/gpt-oss-20b_v2/` | gpt-oss-20b | v2 | `33fda9a` |
-| `outputs/semantic_judge/gemma-4-31b-it_v2/` | Gemma 4 31B | v2 | `33fda9a` |
+| `outputs/semantic_judge/gemma-4-31b-it_v2/` | Gemma 4 31B | v2 | dev `33fda9a`, 나머지 144개 `269017d` (dev run 설정은 `run_config_dev_20261204.json.bak`) |
+| `outputs/semantic_judge/analysis_gemma_v2_all.json`, `summary_all_gemma_v2.json` | 전체 160개 집계 | | |
 | `outputs/semantic_judge/summary_dev_v1.json`, `summary_dev_v2.json`, `summary_dev_gptoss_v2.json` | 집계 | | |
 
 `run_config.json`의 `git_dirty=True`는 run 당시 아직 커밋하지 않았던 이 문서(untracked) 때문이다. 코드 파일은 기록된 commit과 같다.
