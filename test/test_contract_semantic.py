@@ -14,7 +14,12 @@ from src.dataset.schemas import BenchmarkItem, DependencyRelation
 from src.evaluation.metrics.contract_semantic import (
     SYSTEM_PROMPT,
     doc_checklist,
+    doc_checklist_v3,
+    doc_prompt_fingerprint,
     evaluate_contract_semantic,
+    evaluate_document_alignment,
+    is_self_description,
+    purpose_parts,
     evidence_found,
     evidence_match,
     normalize_for_quote,
@@ -288,3 +293,68 @@ class EvaluateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- DOC-ALIGN v3 (content-only) -------------------------------------------------------
+
+class DocAlignV3Test(unittest.TestCase):
+    ITEM = ITEMS[3]
+
+    def test_every_purpose_splits_into_three_parts_and_there_is_no_audience_item(self) -> None:
+        for item in ITEMS:
+            parts = purpose_parts(item)
+            self.assertIsNotNone(parts, item.sample_id)
+            self.assertEqual(len(parts), 3)
+            ids = [d.target_id for d in doc_checklist_v3(item)]
+            self.assertEqual(ids[0], "title")
+            self.assertNotIn("audience", ids)
+            self.assertEqual([i for i in ids if i.startswith("purpose:")], [f"purpose:{p}" for p, _ in parts])
+        self.assertNotEqual(doc_prompt_fingerprint(), prompt_fingerprint())
+
+    def test_self_description_is_told_from_content(self) -> None:
+        for quote in ("This report provides a rigorous analysis of Discounted Cash Flow Valuation.",
+                      "Section 5 derived the estimator and Section 6 interpreted it.",
+                      "In Section~\\ref{sec:proof} we present a proof sketch of the theorem.",
+                      "We derived the mean and variance of each distribution.",
+                      "In summary, the lemma gives the most powerful test."):
+            self.assertTrue(is_self_description(quote), quote)
+        for quote in ("A boxplot displays the median, the quartiles and the whiskers of a sample.",
+                      "We derive the variance by differentiating the moment generating function twice.",
+                      "By Theorem 2, the sequence converges to the same limit.",
+                      "This report provides an overview. A boxplot displays the median and the quartiles."):
+            self.assertFalse(is_self_description(quote), quote)
+
+    def test_passes_resting_on_summary_front_matter_or_self_description_become_fails(self) -> None:
+        summary = next(s for s in self.ITEM.required_sections if s.section_id == "summary")
+        others = [s for s in self.ITEM.required_sections if s.section_id != "summary"]
+        front = "Front matter sentence that tells the reader what lies ahead in plain words."
+        selfdesc = "This report provides a careful analysis of the whole topic for its readers."
+        summary_body = "Body of the summary section with plain words that recap the results."
+        parts = [f"\\section{{{others[0].title}}}\n{selfdesc}\nPlain body text of the first section with several words.\n"]
+        parts += [f"\\section{{{s.title}}}\nPlain text of a middle section number {n} with words.\n" for n, s in enumerate(others[1:])]
+        parts += [f"\\section{{{summary.title}}}\n{summary_body}\n", f"\\section{{Closing}}\n{MARKER}\n"]
+        tex = "\\documentclass{article}\n\\begin{document}\n" + front + "\n" + "\n".join(parts) + "\\end{document}\n"
+        quotes = [MARKER, summary_body, selfdesc, front, "", MARKER, MARKER]
+
+        def scripted(user: str) -> List[dict]:
+            self.assertIn("is NOT evidence", user)
+            items = [{"id": f"D{k}", "verdict": "pass" if q else "fail", "evidence": q, "reason": "r"}
+                     for k, q in enumerate(quotes, start=1)]
+            return [{"items": items}] * 3
+
+        judge = ScriptedJudge(scripted)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "main.tex").write_text(tex)
+            result = evaluate_document_alignment(Path(tmp), self.ITEM, judge)
+        self.assertEqual(len(judge.calls), 1)
+        self.assertEqual(result.judge.prompt_version, "doc_v3")
+        got = {j.target_id: j for j in result.judgments}
+        self.assertEqual(list(got), [d.target_id for d in doc_checklist_v3(self.ITEM)])
+        verdicts = [j.verdict for j in got.values()]
+        self.assertEqual(verdicts, [SemanticVerdict.PASS, SemanticVerdict.FAIL, SemanticVerdict.FAIL, SemanticVerdict.FAIL,
+                                    SemanticVerdict.FAIL, SemanticVerdict.PASS, SemanticVerdict.PASS])
+        reasons = [j.reason for j in got.values()][1:4]
+        for reason, why in zip(reasons, ("summary", "self-description", "front matter")):
+            self.assertTrue(reason.startswith(f"[content-only rule: {why}]"), reason)
+        self.assertAlmostEqual(result.doc_alignment, 3 / 7)
+        self.assertIsNone(result.sec_point)

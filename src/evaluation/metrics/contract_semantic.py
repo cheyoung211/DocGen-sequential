@@ -32,6 +32,9 @@ criterion, so a human label and a judge verdict on the same target pair up.
   (``purpose``), and the overview's genre, level and audience
   (``audience``). The overview's last sentence (compile-ready LaTeX,
   consistent notation, cross-references) is left to the other evaluators.
+  ``evaluate_document_alignment`` (doc_v3, 2026-12-07) is the content-only
+  version: no audience item, the purpose split into its parts, and a pass
+  resting on the document's description of itself counts as a fail.
 
 Evidence and voting: every pass needs a verbatim quote, and a DEP-CONS answer
 always needs a quote from the target. A quote is looked up in the text the
@@ -504,6 +507,131 @@ def prompt_fingerprint() -> str:
     return hashlib.sha256("\x00".join(parts).encode()).hexdigest()[:12]
 
 
+# --- DOC-ALIGN v3: content-only document alignment (2026-12-07) ------------------------
+#
+# The full run with sem_v2 (docs/av_stage5_semantic_judge.md section 6.7) showed that the
+# v2 document checklist is lenient where it matters: the "purpose" item passed on the
+# document's own description of itself ("We present ... with a proof sketch", "Section 5
+# derived ...") in 44% of Single-LLM documents (10% for Full), "audience" never failed
+# (0/450), and a whole purpose sentence was judged as one item. doc_v3 keeps only items
+# that can be checked against what the text does:
+# - ``title``: every subject the title names is developed (an "A and B" title needs both);
+# - ``cover#<n>``: as in v2;
+# - ``purpose:<part>``: the purpose sentence split into its parts (four templates in the
+#   benchmark, one per domain); an unknown purpose stays one ``purpose`` item;
+# - no ``audience`` item.
+# A pass must quote content that does the thing. A quote that only describes the document
+# (``is_self_description``) or that sits in the Summary or the front matter turns that
+# sample into a fail: the document's claims about itself are not evidence.
+
+DOC_PROMPT_VERSION = "doc_v3"
+
+#: document_purpose templates of benchmark_v2_long (``{T}`` is the title) -> (part id, requirement)
+PURPOSE_TEMPLATES: Dict[str, List[Tuple[str, str]]] = {
+    "Explain and formally justify {T}, including precise definitions and at least one theorem with a proof sketch.": [
+        ("definition", 'It gives precise, formal definitions of the central concepts of "{T}" (not only informal descriptions).'),
+        ("theorem", 'It states at least one theorem about "{T}": a precise claim with its hypotheses.'),
+        ("proof", "It gives a proof sketch of such a theorem: the key steps of the argument, not only the claim that it holds."),
+    ],
+    "Derive and interpret {T}, grounding the discussion in explicit notation and a worked example.": [
+        ("derivation", 'It derives the central result of "{T}": the steps from the assumptions or definitions to the result are shown, not only the final formula.'),
+        ("interpretation", "It interprets the derived result: what it means, when it applies, or how to read it."),
+        ("worked_example", 'It works through a concrete example of "{T}" step by step with specific values.'),
+    ],
+    "Explain and analyze {T}, connecting mechanism to broader implications using a consistent categorical framework.": [
+        ("mechanism", 'It explains the mechanism of "{T}": how or why it works, not only what it is.'),
+        ("implications", "It connects that mechanism to broader implications (consequences for practice, other fields or society) and says why they follow."),
+        ("framework", "It sets out a categorical framework (a defined set of categories) and uses those same categories in the analysis."),
+    ],
+    "Analyze {T} using a consistent analytical framework, with clearly labeled hypothetical numerical illustration and explicit risk discussion.": [
+        ("framework", 'It sets out an analytical framework for "{T}" and uses it in the analysis.'),
+        ("numerical", "It gives a numerical illustration that actually computes with numbers, and labels those numbers as hypothetical."),
+        ("risk", 'It discusses risks explicitly: what could go wrong, or what the analysis of "{T}" depends on.'),
+    ],
+}
+
+
+def purpose_parts(item: BenchmarkItem) -> Optional[List[Tuple[str, str]]]:
+    """``[(part id, requirement)]`` for a purpose that follows one of
+    ``PURPOSE_TEMPLATES``; None otherwise."""
+    for template, parts in PURPOSE_TEMPLATES.items():
+        if template.replace("{T}", item.title) == item.document_purpose.strip():
+            return [(pid, text.replace("{T}", item.title)) for pid, text in parts]
+    return None
+
+
+def doc_checklist_v3(item: BenchmarkItem) -> List[DocItem]:
+    items = [DocItem("title", f'Every subject the title "{item.title}" names is developed with substantive content '
+                              f'(defined, explained, derived or applied), not only named; a title that names several '
+                              f'subjects ("A and B", "A: B") needs each of them.')]
+    parts = overview_parts(item)
+    if parts is None:
+        items.append(DocItem("overview", f'The document explains what this description says it covers: "{item.overview}"'))
+    else:
+        items += [DocItem(f"cover#{n}", f'The document explains "{concept}" substantively (defines, develops or applies it), not only names it.')
+                  for n, concept in enumerate(parts["concepts"], start=1)]
+    split = purpose_parts(item)
+    if split is None:
+        items.append(DocItem("purpose", f'The document does what its stated purpose says, every part of it: "{item.document_purpose}"'))
+    else:
+        items += [DocItem(f"purpose:{pid}", text) for pid, text in split]
+    return items
+
+
+DOC_PASS_FAIL_RULE = """- "pass": the text does it. Quote in "evidence" the passage that itself does it: the definition, the theorem, a step of the derivation or proof, the example's computation, the discussion.
+- A sentence in which the document only says what it does or did is NOT evidence: an outline or roadmap, an abstract, a recap in the summary, "this report analyzes ...", "Section 4 derives ...", "we present ...". The document's claims about itself are not checked against what it does. If only such sentences exist, the verdict is "fail".
+- "fail": it does not, or only names or announces it. Leave "evidence" empty."""
+
+
+def document_prompt_v3(item: BenchmarkItem, checklist: Sequence[DocItem], body: str) -> str:
+    listed = "\n".join(f"D{n}. {d.text}" for n, d in enumerate(checklist, start=1))
+    return f"""Document contract:
+- Title: {item.title}
+- Overview: {item.overview}
+- Purpose: {item.document_purpose}
+
+Check the whole document against each item (formatting, LaTeX and cross-references are checked elsewhere; ignore them):
+{listed}
+
+{DOC_PASS_FAIL_RULE}
+
+Document text:
+{_block(body)}
+
+Answer format:
+{{"items": [{{"id": "D1", "verdict": "pass" or "fail", "evidence": "verbatim quote or empty", "reason": "one sentence"}}]}}"""
+
+
+_SELF_DOC = r"(?:document|report|note|tutorial|paper|article|primer|guide|memo|brief|chapter|work|study|text|overview|exposition)"
+_ANNOUNCE = (r"(?:present|derive|establish|show|demonstrate|interpret|illustrate|explore|examine|discuss|introduce|outline|"
+             r"review|summari[sz]e|conclude|turn|focus|cover|provide|develop|analy[sz]e|describe|address)\w*")
+#: past tense: a recap ("we derived ..."); the present tense ("we derive X by ...") is usually the content itself
+_RECAP = (r"(?:presented|derived|established|showed|shown|demonstrated|interpreted|illustrated|explored|examined|discussed|"
+          r"introduced|outlined|reviewed|summari[sz]ed|analy[sz]ed|described|covered|provided|developed|addressed|proved|stated)")
+_SECTION_REF = r"(?:\d+(?:\.\d+)*|~?\\ref\{[^}]*\})"
+_SELF_DESCRIPTION = re.compile(
+    rf"\b(?:this|the present|our) (?:technical )?{_SELF_DOC}\b"
+    rf"|\b(?:sections?|chapters?|parts?)\s*{_SECTION_REF}(?:\s*(?:and|,)\s*{_SECTION_REF})*\s+(?:then\s+|also\s+|further\s+|next\s+)?{_ANNOUNCE}"
+    rf"|\bwe (?:(?:will|shall|have|then|next|also|first|briefly|finally)\s+)+{_ANNOUNCE}"
+    rf"|\bwe {_RECAP}\b|\bwe (?:begin|conclude|turn|close|start|present|outline|introduce|summari[sz]e|review|focus)\b"
+    rf"|\b(?:in summary|to summari[sz]e|in conclusion|the (?:previous|preceding|following|remaining|next) sections?)\b",
+    re.IGNORECASE)
+
+
+def is_self_description(quote: str) -> bool:
+    """Every passage of three or more words in ``quote`` describes the
+    document rather than doing something in it ("This report analyzes ...",
+    "Section 4 derives ...", "We present ...", "In summary, ...")."""
+    fragments = [f for f in _FRAGMENT_BREAK.split(quote or "") if len(normalize_for_quote(f or "").split()) >= 3]
+    return bool(fragments) and all(_SELF_DESCRIPTION.search(f) for f in fragments)
+
+
+def doc_prompt_fingerprint() -> str:
+    parts = [SYSTEM_PROMPT, DOC_PASS_FAIL_RULE, _SELF_DESCRIPTION.pattern] + [
+        inspect.getsource(f) for f in (document_prompt_v3, doc_checklist_v3, purpose_parts)] + [json.dumps(PURPOSE_TEMPLATES)]
+    return hashlib.sha256("\x00".join(parts).encode()).hexdigest()[:12]
+
+
 # --- evaluation ------------------------------------------------------------------------
 
 MapFn = Callable[[Callable, Iterable], Iterable]
@@ -643,6 +771,64 @@ def evaluate_contract_semantic(project_dir: Path, item: BenchmarkItem, judge: Ju
     return _score(result, judgments)
 
 
+#: reason prefix of a pass sample turned into a fail by the doc_v3 content-only rule
+CONTENT_RULE_TAG = "[content-only rule: {why}]"
+
+
+def content_only(sample: SemanticSample, doc: JudgedDocument) -> SemanticSample:
+    """doc_v3: a valid pass whose quote only describes the document, or sits in
+    the Summary or the front matter (abstract), becomes a fail; the quote
+    stays on record and the reason says why."""
+    if not (sample.valid and sample.verdict == "pass"):
+        return sample
+    why = None
+    if is_self_description(sample.evidence):
+        why = "self-description"
+    else:
+        where = doc.locate(sample.evidence)
+        summary = doc.section("summary")
+        if where == "document":
+            why = "front matter"
+        elif summary is not None and where == summary[0]:
+            why = "summary"
+    if why is None:
+        return sample
+    changed = sample.model_copy()
+    changed.verdict = "fail"
+    changed.reason = f"{CONTENT_RULE_TAG.format(why=why)} {sample.reason}"
+    return changed
+
+
+def evaluate_document_alignment(project_dir: Path, item: BenchmarkItem, judge: Judge) -> SemanticContractResult:
+    """DOC-ALIGN with the doc_v3 checklist and the content-only rule: one
+    call per document. Only ``doc_alignment`` (and ``overall``, the same) is
+    scored; SEC-POINT and DEP-CONS stay with ``evaluate_contract_semantic``."""
+    config = judge.config.model_copy(deep=True)
+    config.prompt_version = DOC_PROMPT_VERSION
+    result = SemanticContractResult(sample_id=item.sample_id, judge=config)
+    doc = JudgedDocument.read(Path(project_dir), item)
+    if doc is None:
+        result.errors.append("no main.tex body")
+        return result
+    checklist = doc_checklist_v3(item)
+    try:
+        texts, used = judge.ask(SYSTEM_PROMPT, document_prompt_v3(item, checklist, doc.body))
+    except Exception as exc:  # the items stay unknown
+        result.errors.append(f"{type(exc).__name__}: {str(exc)[:300]}")
+        texts, used = [], {}
+    result.usage = dict(used)
+    unparsed = sum(1 for t in texts if t.strip() and parse_answer(t) is None)
+    if unparsed:
+        result.usage["unparsed"] = unparsed
+    shown = ShownText.of(doc.body)
+    entries = [_entries(parse_answer(t), "items", "D") for t in texts]
+    judgments = [_judgment("DOC-ALIGN", check.target_id, check.text,
+                           [content_only(_sample(e.get(f"D{n}"), shown), doc) for e in entries], doc)
+                 for n, check in enumerate(checklist, start=1)]
+    result.judge.extra.setdefault("evidence_rule", EVIDENCE_RULE + "+content_only")
+    return _score(result, judgments)
+
+
 def _score(result: SemanticContractResult, judgments: List[SemanticJudgment]) -> SemanticContractResult:
     result.judgments = judgments
     scores = []
@@ -721,8 +907,15 @@ __all__ = [
     "OpenAICompatibleJudge",
     "PROMPT_VERSION",
     "ShownText",
+    "DOC_PROMPT_VERSION",
+    "content_only",
     "doc_checklist",
+    "doc_checklist_v3",
+    "doc_prompt_fingerprint",
     "evaluate_contract_semantic",
+    "evaluate_document_alignment",
+    "is_self_description",
+    "purpose_parts",
     "evidence_found",
     "evidence_match",
     "rescore_result",

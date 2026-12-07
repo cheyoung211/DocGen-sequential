@@ -8,7 +8,10 @@ Reads each document's ``main.tex`` (with its ``\\input`` files) at
 ``<run>/<sample_id>/sample_<index>/``, the same layout for every condition,
 and writes one ``SemanticContractResult`` per document to
 ``<out>/<condition>/<sample_id>.json`` plus ``<out>/<condition>/run_config.json``.
-The run directory is only read. Documents already judged with the same
+The run directory is only read. ``--doc-align-v3`` records only DOC-ALIGN
+with the doc_v3 checklist (title, overview concepts, purpose split into its
+parts) and the content-only evidence rule; write it to its own ``--out``.
+Documents already judged with the same
 prompt fingerprint are skipped, so an interrupted run resumes; ``--force``
 judges them again. The deterministic evaluators are untouched; see
 ``src/evaluation/metrics/contract_semantic.py`` and
@@ -31,7 +34,9 @@ sys.path.insert(0, str(ROOT))
 from src.dataset.schemas import BenchmarkItem  # noqa: E402
 from src.evaluation.metrics.contract_semantic import (  # noqa: E402
     OpenAICompatibleJudge,
+    doc_prompt_fingerprint,
     evaluate_contract_semantic,
+    evaluate_document_alignment,
     prompt_fingerprint,
 )
 
@@ -72,12 +77,14 @@ def main(argv=None) -> None:
     parser.add_argument("--doc-workers", type=int, default=4)
     parser.add_argument("--task-workers", type=int, default=8)
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--doc-align-v3", action="store_true",
+                        help="only DOC-ALIGN with the doc_v3 checklist and the content-only rule (one call per document)")
     args = parser.parse_args(argv)
 
     judge = OpenAICompatibleJudge(args.base_url, args.model, n_samples=args.n, temperature=args.temperature,
                                   max_tokens=args.max_tokens, reasoning_effort=args.reasoning_effort,
                                   extra_body=json.loads(args.extra_body) if args.extra_body else None)
-    fingerprint = prompt_fingerprint()
+    fingerprint = doc_prompt_fingerprint() if args.doc_align_v3 else prompt_fingerprint()
     judge.config.extra["prompt_fingerprint"] = fingerprint
     out_dir = args.out / args.condition
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -101,8 +108,11 @@ def main(argv=None) -> None:
 
     def judge_one(index: int, item: BenchmarkItem) -> str:
         project = args.run / item.sample_id / f"sample_{index:03d}"
-        with ThreadPoolExecutor(args.task_workers) as pool:
-            result = evaluate_contract_semantic(project, item, judge, map_fn=pool.map)
+        if args.doc_align_v3:
+            result = evaluate_document_alignment(project, item, judge)
+        else:
+            with ThreadPoolExecutor(args.task_workers) as pool:
+                result = evaluate_contract_semantic(project, item, judge, map_fn=pool.map)
         (out_dir / f"{item.sample_id}.json").write_text(result.model_dump_json(indent=1))
         scores = {k: (round(v, 3) if v is not None else None)
                   for k, v in (("point", result.sec_point), ("purpose", result.sec_purpose),
